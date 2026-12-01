@@ -1,0 +1,16 @@
+.env
+.env.*
+!.env.example
+!.env.production.template
+data/
+work/
+outputs/
+frontend/node_modules/
+frontend/dist/
+backend/__pycache__/
+backend/.pytest_cache/
+*.pyc
+*.tsbuildinfo
+*.sqlite*
+*.db
+.DS_Store

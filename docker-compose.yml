@@ -1,0 +1,48 @@
+services:
+  api:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    restart: unless-stopped
+    environment:
+      DATASWIPE_OWNER_LOGIN: ${DATASWIPE_OWNER_LOGIN:?set DATASWIPE_OWNER_LOGIN}
+      DATASWIPE_PASSWORD_HASH: ${DATASWIPE_PASSWORD_HASH:?set DATASWIPE_PASSWORD_HASH}
+      DATASWIPE_SECRET: ${DATASWIPE_SECRET:?set DATASWIPE_SECRET}
+      DATASWIPE_DATA_DIR: /data
+      DATASWIPE_CLIENT_IP_HEADER: X-DataSwipe-Client-IP
+      DATASWIPE_TRUSTED_PROXY_NETWORKS: 172.16.0.0/12
+      DATASWIPE_MAX_UPLOAD_MB: ${DATASWIPE_MAX_UPLOAD_MB:-4096}
+      DATASWIPE_MAX_DISK_GB: ${DATASWIPE_MAX_DISK_GB:-100}
+      DATASWIPE_MAX_JOBS: ${DATASWIPE_MAX_JOBS:-1}
+    volumes:
+      - dataswipe-data:/data
+
+  web:
+    build:
+      context: .
+      dockerfile: frontend/Dockerfile
+    restart: unless-stopped
+    depends_on:
+      - api
+
+  caddy:
+    image: caddy:2.8-alpine
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    environment:
+      DATASWIPE_DOMAIN: ${DATASWIPE_DOMAIN:-dataswipe.digitalgardens.online}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    depends_on:
+      - web
+      - api
+
+volumes:
+  dataswipe-data:
+  caddy-data:
+  caddy-config:

@@ -1,0 +1,38 @@
+name: dataswipe
+
+services:
+  api:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      DATASWIPE_DATA_DIR: /data
+      DATASWIPE_CLIENT_IP_HEADER: X-DataSwipe-Client-IP
+      DATASWIPE_TRUSTED_PROXY_NETWORKS: 172.16.0.0/12
+    volumes:
+      - /var/lib/dataswipe:/data
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/health', timeout=3)"]
+      interval: 20s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+    networks: [internal]
+
+  web:
+    build:
+      context: .
+      dockerfile: frontend/Dockerfile
+    restart: unless-stopped
+    depends_on:
+      api:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:8090:80"
+    networks: [internal]
+
+networks:
+  internal:
+    driver: bridge

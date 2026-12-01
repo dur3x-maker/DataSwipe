@@ -1,0 +1,25 @@
+{$DATASWIPE_DOMAIN:localhost} {
+	encode zstd gzip
+
+	handle /api/* {
+		reverse_proxy api:8000 {
+			header_up -X-DataSwipe-Client-IP
+			header_up X-DataSwipe-Client-IP {http.request.remote.host}
+		}
+	}
+	handle /media/* {
+		reverse_proxy api:8000 {
+			header_up -X-DataSwipe-Client-IP
+			header_up X-DataSwipe-Client-IP {http.request.remote.host}
+		}
+	}
+	handle {
+		reverse_proxy web:80
+	}
+
+	header {
+		X-Content-Type-Options nosniff
+		Referrer-Policy no-referrer
+		Permissions-Policy "camera=(), microphone=(), geolocation=()"
+	}
+}
