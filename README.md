@@ -1,0 +1,115 @@
+# DataSwipe
+
+DataSwipe turns video into a labeled image dataset without making you manage frames by hand. Upload a video, let the server extract frames, then swipe each frame into `GOOD` or `BAD` and export the result as CSV or ZIP.
+
+**Live app:** [dataswipe.digitalgardens.online](https://dataswipe.digitalgardens.online)
+
+The public demo requires no registration or personal data. It accepts one video up to 250 MB per IP address and automatically deletes demo videos, frames, exports, and dataset metadata after three hours.
+
+## What it does
+
+1. Accepts common video formats such as MP4, MOV, WebM, AVI, and MKV.
+2. Uses FFmpeg to inspect each video and extract JPEG frames at a configurable interval.
+3. Generates lightweight thumbnails for a responsive mobile labeling interface.
+4. Lets the user classify frames with swipe gestures, buttons, or keyboard shortcuts.
+5. Saves every label immediately and supports undo.
+6. Exports a `labels.csv` file or a ZIP containing the selected frames, CSV labels, and a machine-readable manifest.
+
+The UI shows processing progress while the backend probes videos, extracts frames, and builds thumbnails. The next frame gradually appears under the current card during a swipe, so labeling remains visually continuous.
+
+## Technical overview
+
+```text
+Browser / PWA
+    │ HTTPS
+    ▼
+Reverse proxy
+    ├── React static application
+    └── FastAPI API
+            ├── SQLite metadata and label history
+            ├── FFmpeg video processing
+            └── Persistent filesystem storage
+```
+
+- **Frontend:** React, TypeScript, Vite, Framer Motion, PWA support.
+- **Backend:** FastAPI, SQLite, FFmpeg/FFprobe, local persistent storage.
+- **Deployment:** Docker Compose behind Nginx or Caddy with HTTPS.
+- **Processing:** bounded background jobs with persisted progress and error state.
+- **Exports:** CSV for metadata workflows and ZIP for a portable image dataset.
+
+All dataset, video, frame, label, progress, and deletion-deadline records live in SQLite. Original videos, extracted frames, thumbnails, and generated archives live under the configured data directory. Mount that directory as a persistent volume in production.
+
+## Access model
+
+DataSwipe has two access modes:
+
+- **Owner:** a single account configured through environment variables. The password is stored only as an Argon2id hash. Owner datasets use the normal configured upload and storage limits.
+- **Demo:** an anonymous, isolated session with one successful video upload up to 250 MB. Demo sessions cannot read owner data or another demo session's data.
+
+Demo limits are enforced by the backend. Used IP addresses are stored as keyed HMAC fingerprints rather than plaintext addresses, and the history survives dataset cleanup and container restarts. Failed uploads or processing errors release the reservation so the visitor can retry.
+
+## Run with Docker
+
+Create the environment file:
+
+```bash
+cp .env.example .env
+```
+
+Generate an Argon2id password hash:
+
+```bash
+python -c 'from getpass import getpass; from argon2 import PasswordHasher; print(PasswordHasher().hash(getpass("Password: ")))'
+```
+
+Set these required values in `.env`:
+
+```dotenv
+DATASWIPE_OWNER_LOGIN=your-login
+DATASWIPE_PASSWORD_HASH='your-argon2id-hash'
+DATASWIPE_SECRET=a-long-random-application-secret
+DATASWIPE_DOMAIN=your-domain.example
+```
+
+Then start the stack:
+
+```bash
+docker compose up -d --build
+```
+
+`docker-compose.yml` includes Caddy for a standalone VPS. `docker-compose.prod.yml` is the variant used when the host already has a reverse proxy; it publishes the web container only on `127.0.0.1:8090` and keeps the API on the internal Docker network.
+
+## Local development
+
+Install FFmpeg first, then start FastAPI on port 8000 and Vite from `frontend/`. The Vite development server proxies `/api` and `/media` to the backend.
+
+```bash
+python -m venv .venv
+source .venv/bin/activate
+pip install -r backend/requirements.txt
+uvicorn backend.app.main:app --reload --port 8000
+```
+
+In another terminal:
+
+```bash
+cd frontend
+npm install
+npm run dev
+```
+
+## Controls
+
+- `←` — mark as BAD
+- `→` — mark as GOOD
+- `J` / `K` — next / previous frame
+- `Backspace` or `0` — clear the current label
+- `Cmd/Ctrl+Z` — undo
+
+## Production notes
+
+- Never commit `.env`, the SQLite database, uploaded videos, or generated datasets.
+- Terminate HTTPS at a trusted reverse proxy and overwrite the internal client-IP header there. Do not trust a client-supplied forwarding header.
+- Keep the API on the internal Docker network and expose only the web proxy.
+- Back up the persistent data directory if owner datasets must survive disk or VPS failure.
+- Automatic cleanup skips datasets while they are being processed or exported.
