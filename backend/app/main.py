@@ -11,7 +11,7 @@ from pathlib import Path
 from fastapi import BackgroundTasks, Depends, FastAPI, File, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel, Field
-from .auth import AuthContext, ensure_demo_reservation, login, mark_demo_uploaded, release_demo_reservation, require_auth, start_demo
+from .auth import AuthContext, consume_demo_reservation, ensure_demo_reservation, login, mark_demo_uploaded, release_demo_reservation, require_auth, start_demo
 from .config import settings
 from .db import connect, init_db, now_iso
 from .worker import active_downloads, cleanup_loop, process_dataset
@@ -19,6 +19,7 @@ from .worker import active_downloads, cleanup_loop, process_dataset
 
 ALLOWED_EXTENSIONS = {".mp4", ".mov", ".m4v", ".webm", ".avi", ".mkv"}
 ALLOWED_TYPES = {"video/mp4", "video/quicktime", "video/webm", "video/x-msvideo", "video/x-matroska", "application/octet-stream"}
+PREFERENCE_EXTENSIONS = {".jsonl", ".csv"}
 
 
 @asynccontextmanager
@@ -40,10 +41,16 @@ class LoginBody(BaseModel):
 class DatasetBody(BaseModel):
     name: str = Field(min_length=1, max_length=80)
     interval_sec: float = Field(default=2, ge=0.25, le=3600)
+    kind: str = "video"
 
 
 class LabelBody(BaseModel):
     label: str
+    action_id: str = Field(min_length=8, max_length=100)
+
+
+class PreferenceChoiceBody(BaseModel):
+    choice: str
     action_id: str = Field(min_length=8, max_length=100)
 
 
@@ -57,15 +64,18 @@ def dataset_or_404(db, dataset_id, auth: AuthContext):
     return row
 
 
-def stats(db, dataset_id):
-    row = db.execute("SELECT COUNT(*) total, SUM(label='GOOD') good, SUM(label='BAD') bad, SUM(label='UNLABELED') unlabeled FROM frames WHERE dataset_id=?", (dataset_id,)).fetchone()
+def stats(db, dataset):
+    if dataset["kind"] == "preference":
+        row = db.execute("SELECT COUNT(*) total, SUM(choice='A') a, SUM(choice='B') b, SUM(choice='SKIP') skipped, SUM(choice='UNLABELED') unlabeled FROM preferences WHERE dataset_id=?", (dataset["id"],)).fetchone()
+        return {k: int(row[k] or 0) for k in ("total", "a", "b", "skipped", "unlabeled")}
+    row = db.execute("SELECT COUNT(*) total, SUM(label='GOOD') good, SUM(label='BAD') bad, SUM(label='UNLABELED') unlabeled FROM frames WHERE dataset_id=?", (dataset["id"],)).fetchone()
     return {k: int(row[k] or 0) for k in ("total", "good", "bad", "unlabeled")}
 
 
 def serialize_dataset(db, row):
     result = dict(row)
-    result["stats"] = stats(db, row["id"])
-    result["videos"] = [dict(x) for x in db.execute("SELECT id,original_name,duration_sec,width,height,size_bytes,status,error FROM videos WHERE dataset_id=? ORDER BY created_at", (row["id"],))]
+    result["stats"] = stats(db, row)
+    result["videos"] = [] if row["kind"] == "preference" else [dict(x) for x in db.execute("SELECT id,original_name,duration_sec,width,height,size_bytes,status,error FROM videos WHERE dataset_id=? ORDER BY created_at", (row["id"],))]
     return result
 
 
@@ -98,6 +108,8 @@ def list_datasets(auth: AuthContext = Depends(require_auth)):
 
 @app.post("/api/datasets")
 def create_dataset(body: DatasetBody, auth: AuthContext = Depends(require_auth)):
+    if body.kind not in {"video", "preference"}:
+        raise HTTPException(422, "Dataset kind must be video or preference")
     dataset_id = uuid.uuid4().hex
     now = now_iso()
     root = settings.data_dir / "datasets" / dataset_id / "uploads"
@@ -107,7 +119,7 @@ def create_dataset(body: DatasetBody, auth: AuthContext = Depends(require_auth))
         if not auth.is_owner and db.execute("SELECT 1 FROM datasets WHERE owner_type='demo' AND owner_id=?", (auth.subject,)).fetchone():
             raise HTTPException(409, "This demo already has a dataset")
         root.mkdir(parents=True, exist_ok=True)
-        db.execute("INSERT INTO datasets(id,name,interval_sec,owner_type,owner_id,created_at,updated_at) VALUES(?,?,?,?,?,?,?)", (dataset_id, body.name.strip(), body.interval_sec, auth.role, auth.subject, now, now))
+        db.execute("INSERT INTO datasets(id,name,interval_sec,kind,owner_type,owner_id,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)", (dataset_id, body.name.strip(), body.interval_sec, body.kind, auth.role, auth.subject, now, now))
         return serialize_dataset(db, dataset_or_404(db, dataset_id, auth))
 
 
@@ -128,6 +140,8 @@ async def upload_videos(dataset_id: str, files: list[UploadFile] = File(...), au
         if not auth.is_owner:
             db.execute("BEGIN IMMEDIATE")
         dataset = dataset_or_404(db, dataset_id, auth)
+        if dataset["kind"] != "video":
+            raise HTTPException(400, "This dataset accepts a JSONL or CSV preference file")
         video_count = db.execute("SELECT COUNT(*) FROM videos WHERE dataset_id=?", (dataset_id,)).fetchone()[0]
         if not auth.is_owner:
             if dataset["status"] == "uploading":
@@ -179,6 +193,8 @@ async def upload_videos(dataset_id: str, files: list[UploadFile] = File(...), au
 async def start_processing(dataset_id: str, background_tasks: BackgroundTasks, auth: AuthContext = Depends(require_auth)):
     with connect() as db:
         dataset = dataset_or_404(db, dataset_id, auth)
+        if dataset["kind"] != "video":
+            raise HTTPException(400, "Preference datasets do not require video processing")
         count = db.execute("SELECT COUNT(*) FROM videos WHERE dataset_id=?", (dataset_id,)).fetchone()[0]
         if not count:
             raise HTTPException(400, "Upload at least one video")
@@ -198,9 +214,143 @@ async def start_processing(dataset_id: str, background_tasks: BackgroundTasks, a
 @app.get("/api/datasets/{dataset_id}/frames")
 def list_frames(dataset_id: str, auth: AuthContext = Depends(require_auth)):
     with connect() as db:
-        dataset_or_404(db, dataset_id, auth)
+        dataset = dataset_or_404(db, dataset_id, auth)
+        if dataset["kind"] != "video":
+            raise HTTPException(400, "This is a preference dataset")
         rows = db.execute("SELECT id,video_id,frame_index,filename,timestamp_sec,label,updated_at FROM frames WHERE dataset_id=? ORDER BY video_id,frame_index", (dataset_id,)).fetchall()
         return [dict(r) for r in rows]
+
+
+def parse_preference_file(filename: str, raw: bytes) -> list[tuple[str, str, str]]:
+    try:
+        text = raw.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        raise HTTPException(400, "The preference file must be UTF-8 encoded")
+    extension = Path(filename).suffix.lower()
+    records: list[tuple[str, str, str]] = []
+    if extension == ".jsonl":
+        for line_number, line in enumerate(text.splitlines(), 1):
+            if not line.strip():
+                continue
+            try:
+                record = json.loads(line)
+            except json.JSONDecodeError:
+                raise HTTPException(400, f"Invalid JSON on line {line_number}")
+            records.append(validate_preference_record(record, f"line {line_number}"))
+    elif extension == ".csv":
+        reader = csv.DictReader(io.StringIO(text))
+        required = {"prompt", "response_a", "response_b"}
+        if not reader.fieldnames or not required.issubset(reader.fieldnames):
+            raise HTTPException(400, "CSV must contain prompt, response_a, and response_b columns")
+        for row_number, record in enumerate(reader, 2):
+            records.append(validate_preference_record(record, f"row {row_number}"))
+    else:
+        raise HTTPException(415, "Preference import accepts JSONL or CSV")
+    if not records:
+        raise HTTPException(400, "The preference file contains no records")
+    return records
+
+
+def validate_preference_record(record, location: str) -> tuple[str, str, str]:
+    if not isinstance(record, dict):
+        raise HTTPException(400, f"Preference record at {location} must be an object")
+    values = []
+    for field in ("prompt", "response_a", "response_b"):
+        value = record.get(field)
+        if not isinstance(value, str) or not value.strip():
+            raise HTTPException(400, f"{field} at {location} must be a non-empty string")
+        values.append(value.strip())
+    return tuple(values)
+
+
+@app.post("/api/datasets/{dataset_id}/preferences/import")
+async def import_preferences(dataset_id: str, file: UploadFile = File(...), auth: AuthContext = Depends(require_auth)):
+    filename = Path(file.filename or "").name
+    if Path(filename).suffix.lower() not in PREFERENCE_EXTENSIONS:
+        raise HTTPException(415, "Preference import accepts JSONL or CSV")
+    if not auth.is_owner:
+        ensure_demo_reservation(auth.subject)
+    with connect() as db:
+        if not auth.is_owner:
+            db.execute("BEGIN IMMEDIATE")
+        dataset = dataset_or_404(db, dataset_id, auth)
+        if dataset["kind"] != "preference":
+            raise HTTPException(400, "This dataset accepts video files")
+        if dataset["status"] == "uploading":
+            raise HTTPException(409, "An import is already in progress")
+        if db.execute("SELECT 1 FROM preferences WHERE dataset_id=? LIMIT 1", (dataset_id,)).fetchone():
+            raise HTTPException(409, "This preference dataset already contains records")
+        db.execute("UPDATE datasets SET status='uploading',updated_at=? WHERE id=?", (now_iso(), dataset_id))
+    try:
+        total = 0
+        content = bytearray()
+        used_bytes = sum(path.stat().st_size for path in settings.data_dir.rglob("*") if path.is_file())
+        if used_bytes >= settings.max_disk_bytes:
+            raise HTTPException(507, "Server storage limit reached")
+        upload_limit = settings.max_upload_bytes if auth.is_owner else settings.demo_max_upload_bytes
+        while chunk := await file.read(1024 * 1024):
+            total += len(chunk)
+            if total > upload_limit:
+                raise HTTPException(413, "Preference file exceeds the upload limit")
+            if used_bytes + total > settings.max_disk_bytes:
+                raise HTTPException(507, "Server storage limit reached")
+            content.extend(chunk)
+        records = parse_preference_file(filename, bytes(content))
+        now = now_iso()
+        deadline = (datetime.now(timezone.utc) + timedelta(seconds=settings.retention_seconds)).isoformat() if not auth.is_owner else None
+        with connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            if db.execute("SELECT 1 FROM preferences WHERE dataset_id=? LIMIT 1", (dataset_id,)).fetchone():
+                raise HTTPException(409, "This preference dataset already contains records")
+            db.executemany(
+                "INSERT INTO preferences(id,dataset_id,position,prompt,response_a,response_b,updated_at) VALUES(?,?,?,?,?,?,?)",
+                [(uuid.uuid4().hex, dataset_id, position, *record, now) for position, record in enumerate(records)],
+            )
+            db.execute("UPDATE datasets SET status='ready',progress=1,stage_current=?,stage_total=?,delete_after=COALESCE(delete_after,?),updated_at=? WHERE id=?", (len(records), len(records), deadline, now, dataset_id))
+        if not auth.is_owner:
+            mark_demo_uploaded(auth.subject)
+            consume_demo_reservation(auth.subject)
+        return {"imported": len(records), "filename": filename}
+    except Exception:
+        with connect() as db:
+            db.execute("UPDATE datasets SET status='draft',updated_at=? WHERE id=? AND NOT EXISTS (SELECT 1 FROM preferences WHERE dataset_id=?)", (now_iso(), dataset_id, dataset_id))
+        if not auth.is_owner:
+            release_demo_reservation(auth.subject)
+        raise
+
+
+@app.get("/api/datasets/{dataset_id}/preferences")
+def list_preferences(dataset_id: str, auth: AuthContext = Depends(require_auth)):
+    with connect() as db:
+        dataset = dataset_or_404(db, dataset_id, auth)
+        if dataset["kind"] != "preference":
+            raise HTTPException(400, "This is a video dataset")
+        rows = db.execute("SELECT id,position,prompt,response_a,response_b,choice,updated_at FROM preferences WHERE dataset_id=? ORDER BY position", (dataset_id,)).fetchall()
+        return [dict(row) for row in rows]
+
+
+@app.put("/api/datasets/{dataset_id}/preferences/{preference_id}/choice")
+def set_preference_choice(dataset_id: str, preference_id: str, body: PreferenceChoiceBody, auth: AuthContext = Depends(require_auth)):
+    if body.choice not in {"A", "B", "SKIP", "UNLABELED"}:
+        raise HTTPException(422, "Choice must be A, B, SKIP, or UNLABELED")
+    with connect() as db:
+        dataset = dataset_or_404(db, dataset_id, auth)
+        if dataset["kind"] != "preference":
+            raise HTTPException(400, "This is a video dataset")
+        existing_action = db.execute("SELECT new_choice FROM preference_history WHERE action_id=?", (body.action_id,)).fetchone()
+        if existing_action:
+            return {"choice": existing_action["new_choice"], "saved": True}
+        item = db.execute("SELECT choice FROM preferences WHERE id=? AND dataset_id=?", (preference_id, dataset_id)).fetchone()
+        if not item:
+            raise HTTPException(404, "Preference pair not found")
+        now = now_iso()
+        db.execute("UPDATE preferences SET choice=?,updated_at=? WHERE id=?", (body.choice, now, preference_id))
+        db.execute("INSERT INTO preference_history(dataset_id,preference_id,previous_choice,new_choice,action_id,created_at) VALUES(?,?,?,?,?,?)", (dataset_id, preference_id, item["choice"], body.choice, body.action_id, now))
+        if auth.is_owner:
+            db.execute("UPDATE datasets SET updated_at=?,delete_after=NULL WHERE id=?", (now, dataset_id))
+        else:
+            db.execute("UPDATE datasets SET updated_at=? WHERE id=?", (now, dataset_id))
+    return {"choice": body.choice, "saved": True}
 
 
 @app.get("/media/{dataset_id}/{kind}/{frame_id}")
@@ -208,7 +358,9 @@ def media(dataset_id: str, kind: str, frame_id: str, auth: AuthContext = Depends
     if kind not in {"frame", "thumb"}:
         raise HTTPException(404)
     with connect() as db:
-        dataset_or_404(db, dataset_id, auth)
+        dataset = dataset_or_404(db, dataset_id, auth)
+        if dataset["kind"] != "video":
+            raise HTTPException(400, "This is a preference dataset")
         row = db.execute("SELECT filename,thumb_filename FROM frames WHERE id=? AND dataset_id=?", (frame_id, dataset_id)).fetchone()
         if not row:
             raise HTTPException(404)
@@ -222,7 +374,9 @@ def set_label(dataset_id: str, frame_id: str, body: LabelBody, auth: AuthContext
     if body.label not in {"GOOD", "BAD", "UNLABELED"}:
         raise HTTPException(422, "Invalid label")
     with connect() as db:
-        dataset_or_404(db, dataset_id, auth)
+        dataset = dataset_or_404(db, dataset_id, auth)
+        if dataset["kind"] != "video":
+            raise HTTPException(400, "This is a preference dataset")
         existing_action = db.execute("SELECT new_label FROM label_history WHERE action_id=?", (body.action_id,)).fetchone()
         if existing_action:
             return {"label": existing_action["new_label"], "saved": True}
@@ -241,7 +395,14 @@ def set_label(dataset_id: str, frame_id: str, body: LabelBody, auth: AuthContext
 @app.post("/api/datasets/{dataset_id}/undo")
 def undo(dataset_id: str, auth: AuthContext = Depends(require_auth)):
     with connect() as db:
-        dataset_or_404(db, dataset_id, auth)
+        dataset = dataset_or_404(db, dataset_id, auth)
+        if dataset["kind"] == "preference":
+            action = db.execute("SELECT * FROM preference_history WHERE dataset_id=? ORDER BY id DESC LIMIT 1", (dataset_id,)).fetchone()
+            if not action:
+                raise HTTPException(409, "Nothing to undo")
+            db.execute("UPDATE preferences SET choice=?,updated_at=? WHERE id=?", (action["previous_choice"], now_iso(), action["preference_id"]))
+            db.execute("DELETE FROM preference_history WHERE id=?", (action["id"],))
+            return {"preference_id": action["preference_id"], "choice": action["previous_choice"]}
         action = db.execute("SELECT * FROM label_history WHERE dataset_id=? ORDER BY id DESC LIMIT 1", (dataset_id,)).fetchone()
         if not action:
             raise HTTPException(409, "Nothing to undo")
@@ -261,6 +422,25 @@ def make_csv(rows):
     return output.getvalue()
 
 
+def preference_export_rows(db, dataset_id):
+    rows = db.execute("SELECT prompt,response_a,response_b,choice FROM preferences WHERE dataset_id=? AND choice IN ('A','B') ORDER BY position", (dataset_id,)).fetchall()
+    return [
+        {
+            "prompt": row["prompt"],
+            "chosen": row["response_a"] if row["choice"] == "A" else row["response_b"],
+            "rejected": row["response_b"] if row["choice"] == "A" else row["response_a"],
+        }
+        for row in rows
+    ]
+
+
+def make_preference_csv(rows):
+    output = io.StringIO()
+    writer = csv.DictWriter(output, fieldnames=["prompt", "chosen", "rejected"])
+    writer.writeheader(); writer.writerows(rows)
+    return output.getvalue()
+
+
 def arm_deletion(dataset_id: str):
     deadline = datetime.now(timezone.utc) + timedelta(seconds=settings.retention_seconds)
     with connect() as db:
@@ -270,9 +450,22 @@ def arm_deletion(dataset_id: str):
 @app.get("/api/datasets/{dataset_id}/export.csv")
 def export_csv(dataset_id: str, background_tasks: BackgroundTasks, auth: AuthContext = Depends(require_auth)):
     with connect() as db:
-        dataset_or_404(db, dataset_id, auth); content = make_csv(export_rows(db, dataset_id))
+        dataset = dataset_or_404(db, dataset_id, auth)
+        content = make_preference_csv(preference_export_rows(db, dataset_id)) if dataset["kind"] == "preference" else make_csv(export_rows(db, dataset_id))
     background_tasks.add_task(arm_deletion, dataset_id)
     return StreamingResponse(iter([content.encode()]), media_type="text/csv", headers={"Content-Disposition": f'attachment; filename="dataswipe-{dataset_id[:8]}.csv"'})
+
+
+@app.get("/api/datasets/{dataset_id}/export.jsonl")
+def export_jsonl(dataset_id: str, background_tasks: BackgroundTasks, auth: AuthContext = Depends(require_auth)):
+    with connect() as db:
+        dataset = dataset_or_404(db, dataset_id, auth)
+        if dataset["kind"] != "preference":
+            raise HTTPException(400, "JSONL export is available for preference datasets")
+        rows = preference_export_rows(db, dataset_id)
+        content = "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in rows)
+    background_tasks.add_task(arm_deletion, dataset_id)
+    return StreamingResponse(iter([content.encode()]), media_type="application/x-ndjson", headers={"Content-Disposition": f'attachment; filename="dataswipe-{dataset_id[:8]}.jsonl"'})
 
 
 @app.get("/api/datasets/{dataset_id}/export.zip")
@@ -281,7 +474,10 @@ def export_zip(dataset_id: str, background_tasks: BackgroundTasks, auth: AuthCon
     exports = root / "exports"; exports.mkdir(exist_ok=True)
     archive = exports / "dataset.zip"
     with connect() as db:
-        dataset = serialize_dataset(db, dataset_or_404(db, dataset_id, auth)); rows = export_rows(db, dataset_id)
+        dataset_row = dataset_or_404(db, dataset_id, auth)
+        if dataset_row["kind"] != "video":
+            raise HTTPException(400, "ZIP export is available for video datasets")
+        dataset = serialize_dataset(db, dataset_row); rows = export_rows(db, dataset_id)
     manifest = {"format_version": 1, "dataset": {"id": dataset_id, "name": dataset["name"], "interval_sec": dataset["interval_sec"], "created_at": dataset["created_at"]}, "videos": dataset["videos"], "statistics": dataset["stats"], "structure": {"frames": "frames/", "labels": "labels.csv"}}
     active_downloads.add(dataset_id)
     try:
@@ -311,7 +507,11 @@ def delete_dataset(dataset_id: str, auth: AuthContext = Depends(require_auth)):
         row = dataset_or_404(db, dataset_id, auth)
         if row["status"] == "processing" or dataset_id in active_downloads:
             raise HTTPException(409, "Dataset is busy")
+        db.execute("DELETE FROM label_history WHERE dataset_id=?", (dataset_id,))
+        db.execute("DELETE FROM preference_history WHERE dataset_id=?", (dataset_id,))
         db.execute("DELETE FROM datasets WHERE id=?", (dataset_id,))
+        if not auth.is_owner:
+            db.execute("DELETE FROM demo_sessions WHERE id=?", (auth.subject,))
     if not auth.is_owner:
         release_demo_reservation(auth.subject)
     shutil.rmtree(settings.data_dir / "datasets" / dataset_id, ignore_errors=True)

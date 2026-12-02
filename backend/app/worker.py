@@ -158,14 +158,18 @@ async def cleanup_loop():
     while True:
         try:
             with connect() as db:
-                due = db.execute("SELECT id FROM datasets WHERE delete_after IS NOT NULL AND delete_after <= ? AND status != 'processing'", (now_iso(),)).fetchall()
+                due = db.execute("SELECT id,owner_type,owner_id FROM datasets WHERE delete_after IS NOT NULL AND delete_after <= ? AND status != 'processing'", (now_iso(),)).fetchall()
             for row in due:
                 if row["id"] in active_downloads:
                     continue
                 root = settings.data_dir / "datasets" / row["id"]
                 shutil.rmtree(root, ignore_errors=True)
                 with connect() as db:
+                    db.execute("DELETE FROM label_history WHERE dataset_id=?", (row["id"],))
+                    db.execute("DELETE FROM preference_history WHERE dataset_id=?", (row["id"],))
                     db.execute("DELETE FROM datasets WHERE id=?", (row["id"],))
+                    if row["owner_type"] == "demo":
+                        db.execute("DELETE FROM demo_sessions WHERE id=?", (row["owner_id"],))
         except Exception:
             pass
         await asyncio.sleep(60)

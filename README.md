@@ -1,19 +1,30 @@
 # DataSwipe
 
-DataSwipe turns video into a labeled image dataset without making you manage frames by hand. Upload a video, let the server extract frames, then swipe each frame into `GOOD` or `BAD` and export the result as CSV or ZIP.
+DataSwipe is a mobile-first tool for preparing training datasets with swipe gestures. It supports video-frame classification and pairwise response preference labeling in one focused PWA.
 
 **Live app:** [dataswipe.digitalgardens.online](https://dataswipe.digitalgardens.online)
 
-The public demo requires no registration or personal data. It accepts one video up to 250 MB per IP address and automatically deletes demo videos, frames, exports, and dataset metadata after three hours.
+The public demo requires no registration or personal data. It accepts one source file up to 250 MB per IP address and automatically deletes demo uploads, extracted data, exports, and dataset metadata after three hours.
 
 ## What it does
+
+### Video Frame Labeling
 
 1. Accepts common video formats such as MP4, MOV, WebM, AVI, and MKV.
 2. Uses FFmpeg to inspect each video and extract JPEG frames at a configurable interval.
 3. Generates lightweight thumbnails for a responsive mobile labeling interface.
-4. Lets the user classify frames with swipe gestures, buttons, or keyboard shortcuts.
-5. Saves every label immediately and supports undo.
-6. Exports a `labels.csv` file or a ZIP containing the selected frames, CSV labels, and a machine-readable manifest.
+4. Classifies frames as `GOOD` or `BAD` with swipes, buttons, or keyboard shortcuts.
+5. Exports `labels.csv` or a ZIP containing frames, labels, and a machine-readable manifest.
+
+### Preference Labeling
+
+1. Imports JSONL or CSV records with `prompt`, `response_a`, and `response_b` fields.
+2. Presents the prompt above two visually equal response columns.
+3. Uses a left swipe for response A and a right swipe for response B.
+4. Supports navigation, changing earlier choices, Undo, and an explicit Skip action.
+5. Exports only decided pairs as DPO-compatible JSONL or CSV with `prompt`, `chosen`, and `rejected` fields. Skipped and unlabeled records are excluded.
+
+Every decision is saved optimistically and synchronized with the backend. The mobile card view supports vertical reading of long responses without assigning Skip to a swipe gesture.
 
 The UI shows processing progress while the backend probes videos, extracts frames, and builds thumbnails. The next frame gradually appears under the current card during a swipe, so labeling remains visually continuous.
 
@@ -26,7 +37,7 @@ Browser / PWA
 Reverse proxy
     ├── React static application
     └── FastAPI API
-            ├── SQLite metadata and label history
+            ├── SQLite metadata, decisions, and undo history
             ├── FFmpeg video processing
             └── Persistent filesystem storage
 ```
@@ -35,16 +46,16 @@ Reverse proxy
 - **Backend:** FastAPI, SQLite, FFmpeg/FFprobe, local persistent storage.
 - **Deployment:** Docker Compose behind Nginx or Caddy with HTTPS.
 - **Processing:** bounded background jobs with persisted progress and error state.
-- **Exports:** CSV for metadata workflows and ZIP for a portable image dataset.
+- **Exports:** DPO JSONL/CSV for preferences; CSV/ZIP for video-frame datasets.
 
-All dataset, video, frame, label, progress, and deletion-deadline records live in SQLite. Original videos, extracted frames, thumbnails, and generated archives live under the configured data directory. Mount that directory as a persistent volume in production.
+All dataset, frame, preference, decision, progress, and deletion-deadline records live in SQLite. Original videos, extracted frames, thumbnails, and generated archives live under the configured data directory. Mount that directory as a persistent volume in production.
 
 ## Access model
 
 DataSwipe has two access modes:
 
 - **Owner:** a single account configured through environment variables. The password is stored only as an Argon2id hash. Owner datasets use the normal configured upload and storage limits.
-- **Demo:** an anonymous, isolated session with one successful video upload up to 250 MB. Demo sessions cannot read owner data or another demo session's data.
+- **Demo:** an anonymous, isolated session with one successful source-file upload up to 250 MB. It may be a video or a JSONL/CSV preference file. Demo sessions cannot read owner data or another demo session's data.
 
 Demo limits are enforced by the backend. Used IP addresses are stored as keyed HMAC fingerprints rather than plaintext addresses, and the history survives dataset cleanup and container restarts. Failed uploads or processing errors release the reservation so the visitor can retry.
 
@@ -98,13 +109,33 @@ npm install
 npm run dev
 ```
 
+## Import format for preferences
+
+JSONL uses one object per line:
+
+```json
+{"prompt":"Question or instruction","response_a":"First response","response_b":"Second response"}
+```
+
+CSV uses the same three names as its header. A synthetic 24-pair file for manual testing is included at [`examples/preference-sample.jsonl`](examples/preference-sample.jsonl).
+
 ## Controls
+
+### Video frames
 
 - `←` — mark as BAD
 - `→` — mark as GOOD
 - `J` / `K` — next / previous frame
 - `Backspace` or `0` — clear the current label
 - `Cmd/Ctrl+Z` — undo
+
+### Preferences
+
+- `←` — choose response A
+- `→` — choose response B
+- `J` / `K` — next / previous pair
+- `Cmd/Ctrl+Z` — undo the latest choice or Skip
+- `Skip` button — move on without a winner; the pair is omitted from training exports
 
 ## Production notes
 

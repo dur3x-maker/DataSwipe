@@ -29,6 +29,7 @@ def init_db():
         db.executescript("""
         CREATE TABLE IF NOT EXISTS datasets (
             id TEXT PRIMARY KEY, name TEXT NOT NULL, interval_sec REAL NOT NULL,
+            kind TEXT NOT NULL DEFAULT 'video' CHECK(kind IN ('video','preference')),
             status TEXT NOT NULL DEFAULT 'draft', progress REAL NOT NULL DEFAULT 0,
             processing_phase TEXT, stage_current INTEGER NOT NULL DEFAULT 0,
             stage_total INTEGER NOT NULL DEFAULT 0,
@@ -56,6 +57,19 @@ def init_db():
             frame_id TEXT NOT NULL, previous_label TEXT NOT NULL, new_label TEXT NOT NULL,
             action_id TEXT NOT NULL UNIQUE, created_at TEXT NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS preferences (
+            id TEXT PRIMARY KEY, dataset_id TEXT NOT NULL REFERENCES datasets(id) ON DELETE CASCADE,
+            position INTEGER NOT NULL, prompt TEXT NOT NULL, response_a TEXT NOT NULL,
+            response_b TEXT NOT NULL, choice TEXT NOT NULL DEFAULT 'UNLABELED'
+                CHECK(choice IN ('A','B','SKIP','UNLABELED')),
+            updated_at TEXT NOT NULL, UNIQUE(dataset_id, position)
+        );
+        CREATE INDEX IF NOT EXISTS idx_preferences_dataset ON preferences(dataset_id, position);
+        CREATE TABLE IF NOT EXISTS preference_history (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, dataset_id TEXT NOT NULL,
+            preference_id TEXT NOT NULL, previous_choice TEXT NOT NULL,
+            new_choice TEXT NOT NULL, action_id TEXT NOT NULL UNIQUE, created_at TEXT NOT NULL
+        );
         CREATE TABLE IF NOT EXISTS demo_sessions (
             id TEXT PRIMARY KEY, ip_hash TEXT NOT NULL, created_at TEXT NOT NULL,
             expires_at TEXT NOT NULL
@@ -66,6 +80,8 @@ def init_db():
         );
         """)
         columns = {row["name"] for row in db.execute("PRAGMA table_info(datasets)")}
+        if "kind" not in columns:
+            db.execute("ALTER TABLE datasets ADD COLUMN kind TEXT NOT NULL DEFAULT 'video'")
         if "processing_phase" not in columns:
             db.execute("ALTER TABLE datasets ADD COLUMN processing_phase TEXT")
         if "stage_current" not in columns:
