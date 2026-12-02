@@ -465,7 +465,7 @@ def export_jsonl(dataset_id: str, background_tasks: BackgroundTasks, auth: AuthC
         rows = preference_export_rows(db, dataset_id)
         content = "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in rows)
     background_tasks.add_task(arm_deletion, dataset_id)
-    return StreamingResponse(iter([content.encode()]), media_type="application/x-ndjson", headers={"Content-Disposition": f'attachment; filename="dataswipe-{dataset_id[:8]}.jsonl"'})
+    return StreamingResponse(iter([content.encode()]), media_type="application/jsonl", headers={"Content-Disposition": f'attachment; filename="dataswipe-{dataset_id[:8]}.jsonl"'})
 
 
 @app.get("/api/datasets/{dataset_id}/export.zip")

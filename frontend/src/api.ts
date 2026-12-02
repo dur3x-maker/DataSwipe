@@ -44,5 +44,7 @@ function uploadFile(path:string, field:string, file:File, onProgress:(n:number)=
 export async function download(path:string, filename:string) {
   const response = await fetch(path,{headers:{Authorization:`Bearer ${getToken()}`}})
   if (!response.ok) {let message='Export failed';try{message=(await response.json()).detail||message}catch{}throw new Error(message)}
-  const url=URL.createObjectURL(await response.blob()), a=document.createElement('a'); a.href=url;a.download=filename;a.click();setTimeout(()=>URL.revokeObjectURL(url),1000)
+  const source=await response.blob()
+  const blob=filename.toLowerCase().endsWith('.jsonl')?new Blob([source],{type:'application/jsonl;charset=utf-8'}):source
+  const url=URL.createObjectURL(blob), a=document.createElement('a'); a.href=url;a.download=filename;a.click();setTimeout(()=>URL.revokeObjectURL(url),1000)
 }

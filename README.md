@@ -23,6 +23,7 @@ The public demo requires no registration or personal data. It accepts one source
 3. Uses a left swipe for response A and a right swipe for response B.
 4. Supports navigation, changing earlier choices, Undo, and an explicit Skip action.
 5. Exports only decided pairs as DPO-compatible JSONL or CSV with `prompt`, `chosen`, and `rejected` fields. Skipped and unlabeled records are excluded.
+6. Opens a dismissible completion summary at 100% while keeping every pair available for review and correction.
 
 Every decision is saved optimistically and synchronized with the backend. The mobile card view supports vertical reading of long responses without assigning Skip to a swipe gesture.
 
