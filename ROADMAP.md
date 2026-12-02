@@ -7,6 +7,7 @@
 - [x] Библиотека датасетов, авторизация владельца, анонимное demo с лимитом одной загрузки до 250 МиБ на IP, TTL и удаление.
 - [x] Video Frame Labeling: мультизагрузка владельца, FFmpeg-кадры/миниатюры, GOOD/BAD, Undo, очистка метки, лента, CSV/ZIP.
 - [x] Preference Labeling: UTF-8 JSONL/CSV, A/B, Skip, Undo, повторная правка, JSONL/CSV только с выбранными парами.
+- [x] Response Labeling (KTO): UTF-8 JSONL/CSV с prompt,completion; BAD/GOOD, Skip, Undo, повторная правка, JSONL/CSV только с boolean-метками.
 - [x] Preference UX fixes из локального e583786: выбор .jsonl без accept, окно завершения и доступная последняя карточка, MIME JSONL и нормализация Blob. Эквивалентное дерево файлов опубликовано на GitHub и production.
 - [x] PWA, светлая/тёмная темы, мобильный интерфейс, локальная очередь решений с повторной отправкой.
 
@@ -21,4 +22,4 @@
 
 ## Возможные следующие режимы — только после отдельного решения
 
-Image Labeling, Response Labeling (KTO), Text Classification, Similarity Labeling, Multi-class, Video Clip Labeling и Audio Labeling обсуждались как варианты. Их входные/выходные форматы и приоритеты пока не являются API-контрактами. Не добавлять награды, streaks и обучение моделей. Bounding boxes и segmentation не планировать без отдельного решения.
+Image Labeling, Text Classification, Similarity Labeling, Multi-class, Video Clip Labeling и Audio Labeling обсуждались как варианты. Их входные/выходные форматы и приоритеты пока не являются API-контрактами. Не добавлять награды, streaks и обучение моделей. Bounding boxes и segmentation не планировать без отдельного решения.

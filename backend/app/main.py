@@ -65,7 +65,7 @@ def dataset_or_404(db, dataset_id, auth: AuthContext):
 
 
 def stats(db, dataset):
-    if dataset["kind"] == "preference":
+    if dataset["kind"] in {"preference", "response"}:
         row = db.execute("SELECT COUNT(*) total, SUM(choice='A') a, SUM(choice='B') b, SUM(choice='SKIP') skipped, SUM(choice='UNLABELED') unlabeled FROM preferences WHERE dataset_id=?", (dataset["id"],)).fetchone()
         return {k: int(row[k] or 0) for k in ("total", "a", "b", "skipped", "unlabeled")}
     row = db.execute("SELECT COUNT(*) total, SUM(label='GOOD') good, SUM(label='BAD') bad, SUM(label='UNLABELED') unlabeled FROM frames WHERE dataset_id=?", (dataset["id"],)).fetchone()
@@ -75,7 +75,7 @@ def stats(db, dataset):
 def serialize_dataset(db, row):
     result = dict(row)
     result["stats"] = stats(db, row)
-    result["videos"] = [] if row["kind"] == "preference" else [dict(x) for x in db.execute("SELECT id,original_name,duration_sec,width,height,size_bytes,status,error FROM videos WHERE dataset_id=? ORDER BY created_at", (row["id"],))]
+    result["videos"] = [] if row["kind"] != "video" else [dict(x) for x in db.execute("SELECT id,original_name,duration_sec,width,height,size_bytes,status,error FROM videos WHERE dataset_id=? ORDER BY created_at", (row["id"],))]
     return result
 
 
@@ -108,8 +108,8 @@ def list_datasets(auth: AuthContext = Depends(require_auth)):
 
 @app.post("/api/datasets")
 def create_dataset(body: DatasetBody, auth: AuthContext = Depends(require_auth)):
-    if body.kind not in {"video", "preference"}:
-        raise HTTPException(422, "Dataset kind must be video or preference")
+    if body.kind not in {"video", "preference", "response"}:
+        raise HTTPException(422, "Dataset kind must be video, preference, or response")
     dataset_id = uuid.uuid4().hex
     now = now_iso()
     root = settings.data_dir / "datasets" / dataset_id / "uploads"
@@ -221,7 +221,7 @@ def list_frames(dataset_id: str, auth: AuthContext = Depends(require_auth)):
         return [dict(r) for r in rows]
 
 
-def parse_preference_file(filename: str, raw: bytes) -> list[tuple[str, str, str]]:
+def parse_preference_file(filename: str, raw: bytes, kind: str = "preference") -> list[tuple[str, str, str]]:
     try:
         text = raw.decode("utf-8-sig")
     except UnicodeDecodeError:
@@ -236,14 +236,14 @@ def parse_preference_file(filename: str, raw: bytes) -> list[tuple[str, str, str
                 record = json.loads(line)
             except json.JSONDecodeError:
                 raise HTTPException(400, f"Invalid JSON on line {line_number}")
-            records.append(validate_preference_record(record, f"line {line_number}"))
+            records.append(validate_preference_record(record, f"line {line_number}", kind))
     elif extension == ".csv":
         reader = csv.DictReader(io.StringIO(text))
-        required = {"prompt", "response_a", "response_b"}
+        required = {"prompt", "completion"} if kind == "response" else {"prompt", "response_a", "response_b"}
         if not reader.fieldnames or not required.issubset(reader.fieldnames):
-            raise HTTPException(400, "CSV must contain prompt, response_a, and response_b columns")
+            raise HTTPException(400, f"CSV must contain {', '.join(sorted(required))} columns")
         for row_number, record in enumerate(reader, 2):
-            records.append(validate_preference_record(record, f"row {row_number}"))
+            records.append(validate_preference_record(record, f"row {row_number}", kind))
     else:
         raise HTTPException(415, "Preference import accepts JSONL or CSV")
     if not records:
@@ -251,16 +251,16 @@ def parse_preference_file(filename: str, raw: bytes) -> list[tuple[str, str, str
     return records
 
 
-def validate_preference_record(record, location: str) -> tuple[str, str, str]:
+def validate_preference_record(record, location: str, kind: str = "preference") -> tuple[str, str, str]:
     if not isinstance(record, dict):
         raise HTTPException(400, f"Preference record at {location} must be an object")
     values = []
-    for field in ("prompt", "response_a", "response_b"):
+    for field in (("prompt", "completion") if kind == "response" else ("prompt", "response_a", "response_b")):
         value = record.get(field)
         if not isinstance(value, str) or not value.strip():
             raise HTTPException(400, f"{field} at {location} must be a non-empty string")
         values.append(value.strip())
-    return tuple(values)
+    return (values[0], values[1], "") if kind == "response" else tuple(values)
 
 
 @app.post("/api/datasets/{dataset_id}/preferences/import")
@@ -274,7 +274,7 @@ async def import_preferences(dataset_id: str, file: UploadFile = File(...), auth
         if not auth.is_owner:
             db.execute("BEGIN IMMEDIATE")
         dataset = dataset_or_404(db, dataset_id, auth)
-        if dataset["kind"] != "preference":
+        if dataset["kind"] not in {"preference", "response"}:
             raise HTTPException(400, "This dataset accepts video files")
         if dataset["status"] == "uploading":
             raise HTTPException(409, "An import is already in progress")
@@ -295,7 +295,7 @@ async def import_preferences(dataset_id: str, file: UploadFile = File(...), auth
             if used_bytes + total > settings.max_disk_bytes:
                 raise HTTPException(507, "Server storage limit reached")
             content.extend(chunk)
-        records = parse_preference_file(filename, bytes(content))
+        records = parse_preference_file(filename, bytes(content), dataset["kind"])
         now = now_iso()
         deadline = (datetime.now(timezone.utc) + timedelta(seconds=settings.retention_seconds)).isoformat() if not auth.is_owner else None
         with connect() as db:
@@ -323,7 +323,7 @@ async def import_preferences(dataset_id: str, file: UploadFile = File(...), auth
 def list_preferences(dataset_id: str, auth: AuthContext = Depends(require_auth)):
     with connect() as db:
         dataset = dataset_or_404(db, dataset_id, auth)
-        if dataset["kind"] != "preference":
+        if dataset["kind"] not in {"preference", "response"}:
             raise HTTPException(400, "This is a video dataset")
         rows = db.execute("SELECT id,position,prompt,response_a,response_b,choice,updated_at FROM preferences WHERE dataset_id=? ORDER BY position", (dataset_id,)).fetchall()
         return [dict(row) for row in rows]
@@ -335,7 +335,7 @@ def set_preference_choice(dataset_id: str, preference_id: str, body: PreferenceC
         raise HTTPException(422, "Choice must be A, B, SKIP, or UNLABELED")
     with connect() as db:
         dataset = dataset_or_404(db, dataset_id, auth)
-        if dataset["kind"] != "preference":
+        if dataset["kind"] not in {"preference", "response"}:
             raise HTTPException(400, "This is a video dataset")
         existing_action = db.execute("SELECT new_choice FROM preference_history WHERE action_id=?", (body.action_id,)).fetchone()
         if existing_action:
@@ -396,7 +396,7 @@ def set_label(dataset_id: str, frame_id: str, body: LabelBody, auth: AuthContext
 def undo(dataset_id: str, auth: AuthContext = Depends(require_auth)):
     with connect() as db:
         dataset = dataset_or_404(db, dataset_id, auth)
-        if dataset["kind"] == "preference":
+        if dataset["kind"] in {"preference", "response"}:
             action = db.execute("SELECT * FROM preference_history WHERE dataset_id=? ORDER BY id DESC LIMIT 1", (dataset_id,)).fetchone()
             if not action:
                 raise HTTPException(409, "Nothing to undo")
@@ -434,10 +434,16 @@ def preference_export_rows(db, dataset_id):
     ]
 
 
-def make_preference_csv(rows):
+def response_export_rows(db, dataset_id):
+    return [{"prompt": row["prompt"], "completion": row["response_a"], "label": row["choice"] == "B"}
+            for row in db.execute("SELECT prompt,response_a,choice FROM preferences WHERE dataset_id=? AND choice IN ('A','B') ORDER BY position", (dataset_id,))]
+
+
+def make_preference_csv(rows, kind="preference"):
     output = io.StringIO()
-    writer = csv.DictWriter(output, fieldnames=["prompt", "chosen", "rejected"])
-    writer.writeheader(); writer.writerows(rows)
+    writer = csv.DictWriter(output, fieldnames=["prompt", "completion", "label"] if kind == "response" else ["prompt", "chosen", "rejected"])
+    writer.writeheader()
+    writer.writerows(({**row, "label": str(row["label"]).lower()} for row in rows) if kind == "response" else rows)
     return output.getvalue()
 
 
@@ -451,7 +457,7 @@ def arm_deletion(dataset_id: str):
 def export_csv(dataset_id: str, background_tasks: BackgroundTasks, auth: AuthContext = Depends(require_auth)):
     with connect() as db:
         dataset = dataset_or_404(db, dataset_id, auth)
-        content = make_preference_csv(preference_export_rows(db, dataset_id)) if dataset["kind"] == "preference" else make_csv(export_rows(db, dataset_id))
+        content = make_preference_csv(preference_export_rows(db, dataset_id)) if dataset["kind"] == "preference" else make_preference_csv(response_export_rows(db, dataset_id), "response") if dataset["kind"] == "response" else make_csv(export_rows(db, dataset_id))
     background_tasks.add_task(arm_deletion, dataset_id)
     return StreamingResponse(iter([content.encode()]), media_type="text/csv", headers={"Content-Disposition": f'attachment; filename="dataswipe-{dataset_id[:8]}.csv"'})
 
@@ -460,9 +466,9 @@ def export_csv(dataset_id: str, background_tasks: BackgroundTasks, auth: AuthCon
 def export_jsonl(dataset_id: str, background_tasks: BackgroundTasks, auth: AuthContext = Depends(require_auth)):
     with connect() as db:
         dataset = dataset_or_404(db, dataset_id, auth)
-        if dataset["kind"] != "preference":
-            raise HTTPException(400, "JSONL export is available for preference datasets")
-        rows = preference_export_rows(db, dataset_id)
+        if dataset["kind"] not in {"preference", "response"}:
+            raise HTTPException(400, "JSONL export is available for text datasets")
+        rows = response_export_rows(db, dataset_id) if dataset["kind"] == "response" else preference_export_rows(db, dataset_id)
         content = "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in rows)
     background_tasks.add_task(arm_deletion, dataset_id)
     return StreamingResponse(iter([content.encode()]), media_type="application/jsonl", headers={"Content-Disposition": f'attachment; filename="dataswipe-{dataset_id[:8]}.jsonl"'})

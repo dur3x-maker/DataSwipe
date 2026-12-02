@@ -29,7 +29,7 @@ def init_db():
         db.executescript("""
         CREATE TABLE IF NOT EXISTS datasets (
             id TEXT PRIMARY KEY, name TEXT NOT NULL, interval_sec REAL NOT NULL,
-            kind TEXT NOT NULL DEFAULT 'video' CHECK(kind IN ('video','preference')),
+            kind TEXT NOT NULL DEFAULT 'video' CHECK(kind IN ('video','preference','response')),
             status TEXT NOT NULL DEFAULT 'draft', progress REAL NOT NULL DEFAULT 0,
             processing_phase TEXT, stage_current INTEGER NOT NULL DEFAULT 0,
             stage_total INTEGER NOT NULL DEFAULT 0,
@@ -104,3 +104,23 @@ def init_db():
             INSERT INTO demo_ip_usage SELECT * FROM demo_ip_usage_old;
             DROP TABLE demo_ip_usage_old;
             """)
+    # Existing databases have a CHECK constraint that predates response labeling.
+    with sqlite3.connect(DB_PATH, timeout=30) as db:
+        schema = db.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='datasets'").fetchone()[0]
+        if "CHECK(kind IN ('video','preference'))" in schema:
+            db.execute("PRAGMA foreign_keys=OFF")
+            db.execute("BEGIN IMMEDIATE")
+            try:
+                columns = [row[1] for row in db.execute("PRAGMA table_info(datasets)")]
+                column_list = ",".join(columns)
+                db.execute(schema.replace("CREATE TABLE datasets", "CREATE TABLE datasets_response", 1).replace("'video','preference'", "'video','preference','response'", 1))
+                db.execute(f"INSERT INTO datasets_response ({column_list}) SELECT {column_list} FROM datasets")
+                db.execute("DROP TABLE datasets")
+                db.execute("ALTER TABLE datasets_response RENAME TO datasets")
+                db.execute("CREATE INDEX idx_datasets_owner ON datasets(owner_type,owner_id,updated_at)")
+                if db.execute("PRAGMA foreign_key_check").fetchone():
+                    raise sqlite3.IntegrityError("Foreign key check failed after datasets migration")
+                db.commit()
+            except Exception:
+                db.rollback()
+                raise

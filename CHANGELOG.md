@@ -1,5 +1,12 @@
 # DataSwipe — история изменений
 
+## 2026-12-02 — Response Labeling (KTO)
+
+- Добавлен третий режим: импорт UTF-8 JSONL/CSV с prompt,completion, одна карточка с Prompt и Response, BAD/GOOD, Skip, Undo, пересмотр и окно завершения.
+- KTO переиспользует таблицу и API решений Preference; внутренние A/B соответствуют BAD/GOOD. Экспорт JSONL выдаёт boolean label, CSV — строчные true/false. Skip и UNLABELED исключены.
+- Добавлена миграция ограничения datasets.kind для существующих SQLite-баз с сохранением записей и проверкой внешних ключей.
+- Проверены TypeScript typecheck, production build, четыре изолированных API-теста (включая миграцию, ошибки импорта, Unicode, сохранение, Undo и базовые регрессии Preference/Video). В локальном браузере при 390×844 проверены импорт, карточка в обеих темах, GOOD, Skip, Undo и окно завершения. Публикация указана в итоговом отчёте задачи.
+
 ## 2026-12-02 — публикация Preference UX Fixes
 
 - Подтверждено наличие локального коммита e583786 и трёх исправлений в текущем коде: выбор JSONL в Safari iOS, закрываемое окно Labeling complete при 100% и MIME/Blob для имени .jsonl. Код повторно не изменялся.

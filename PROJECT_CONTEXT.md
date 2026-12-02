@@ -4,19 +4,19 @@
 
 ## Назначение и структура
 
-DataSwipe — мобильная PWA для ручной подготовки датасетов. Реализованы два режима: разметка кадров видео (video) и попарный выбор ответов (preference). Модели внутри приложения не обучаются. Интерфейс ориентирован на iPhone, поддерживает светлую и тёмную темы и Safe Areas.
+DataSwipe — мобильная PWA для ручной подготовки датасетов. Реализованы три режима: разметка кадров видео (video), попарный выбор ответов (preference) и оценка отдельного ответа (response, KTO). Модели внутри приложения не обучаются. Интерфейс ориентирован на iPhone, поддерживает светлую и тёмную темы и Safe Areas.
 
 | Часть | Реализация |
 | --- | --- |
 | frontend/src/App.tsx | Вход, demo, библиотека, создание и импорт датасетов, прогресс обработки. |
 | frontend/src/Labeler.tsx | Разметка видео: карточка, лента кадров, локальная очередь решений. |
-| frontend/src/PreferenceLabeler.tsx | A/B, Skip, Undo, лента пар, окно завершения, локальная очередь. |
+| frontend/src/PreferenceLabeler.tsx | A/B и BAD/GOOD для KTO, Skip, Undo, лента, окно завершения, локальная очередь. |
 | frontend/src/api.ts, types.ts, styles.css | API-клиент, типы, стили. |
 | backend/app/main.py | FastAPI: импорт, решения, Undo, экспорт, удаление, доступ к кадрам. |
 | backend/app/auth.py, db.py, worker.py, config.py | JWT и demo-лимиты, SQLite, FFmpeg/фоновые задачи и очистка, настройки. |
 | docker-compose.yml, docker-compose.prod.yml | Варианты с Caddy и с внешним reverse proxy; production-вариант публикует web на 127.0.0.1:8090, API остаётся во внутренней сети. |
 
-Frontend: React 18, TypeScript, Vite 6, Framer Motion 11, vite-plugin-pwa. Backend: FastAPI, SQLite (WAL), FFmpeg/FFprobe или запасной imageio-ffmpeg. Данные в каталоге DATASWIPE_DATA_DIR (по умолчанию ./data): dataswipe.sqlite3, исходные видео, JPEG-кадры, миниатюры и созданные ZIP. Preference-записи хранятся в SQLite; исходный JSONL/CSV отдельно не сохраняется. В production Compose каталог примонтирован к /var/lib/dataswipe на хосте.
+Frontend: React 18, TypeScript, Vite 6, Framer Motion 11, vite-plugin-pwa. Backend: FastAPI, SQLite (WAL), FFmpeg/FFprobe или запасной imageio-ffmpeg. Данные в каталоге DATASWIPE_DATA_DIR (по умолчанию ./data): dataswipe.sqlite3, исходные видео, JPEG-кадры, миниатюры и созданные ZIP. Preference- и KTO-записи хранятся в SQLite; исходный JSONL/CSV отдельно не сохраняется. В production Compose каталог примонтирован к /var/lib/dataswipe на хосте.
 
 ## Доступ, сроки хранения и ограничения
 
@@ -42,9 +42,19 @@ export.csv содержит **все** кадры, включая UNLABELED, с 
 
 export.jsonl и export.csv содержат только выборы A/B и поля prompt,chosen,rejected в исходном порядке пар; SKIP и UNLABELED исключены. JSONL сериализуется с ensure_ascii=False, MIME ответа — application/jsonl, CSV — text/csv. Сервер выдаёт имя dataswipe-<8 символов ID>.<тип>, браузерный клиент предлагает <имя датасета>.<тип> через Blob и атрибут download; фактическое имя в iOS Safari не проверено.
 
+### Response Labeling (KTO)
+
+Импорт одного UTF-8/UTF-8 BOM файла .jsonl или .csv с непустыми строковыми `prompt` и `completion`. JSONL содержит один объект на строку, CSV — заголовок с этими колонками. Ошибочные и пустые файлы отвергаются. После успешного импорта датасет ready; повторный импорт запрещён. Режим использует те же таблицу `preferences`, маршруты `/preferences` и локальную очередь, что и Preference Labeling: `response_a` хранит `completion`, `response_b` пуст; внутреннее A означает BAD, B — GOOD. Это различается по `datasets.kind=response`.
+
+Карточка показывает один Prompt и один Response. Свайп влево/кнопка BAD сохраняет A, вправо/GOOD — B. Доступны Skip, Undo, клавиши, лента, пересмотр и изменение меток, окно Labeling complete с JSONL/CSV и продолжением проверки. Экспорт `prompt,completion,label` содержит только решения A/B в исходном порядке; JSONL `label` — boolean, CSV — строчные `true`/`false`. SKIP и UNLABELED исключены.
+
 ## Сохранение и миграции
 
-Решения сначала отражаются в UI и кладутся в отдельные очереди localStorage для видео и preferences; API использует уникальный action_id для повторной отправки. Очереди повторяются при входе в экран и событии online. Undo выполняется сервером по последней записи истории данного датасета. SQLite создаётся через init_db; для ранее существующей таблицы datasets есть добавление колонок kind, прогресса и владельца, а для demo_ip_usage — переход к состоянию uploaded. Автоматических тестов миграций в репозитории нет.
+Решения сначала отражаются в UI и кладутся в отдельные очереди localStorage для видео и preferences (включая KTO); API использует уникальный action_id для повторной отправки. Очереди повторяются при входе в экран и событии online. Undo выполняется сервером по последней записи истории данного датасета. SQLite создаётся через init_db; для ранее существующей таблицы datasets есть добавление колонок kind, прогресса и владельца, а старое ограничение kind перестраивается с сохранением строк и проверкой внешних ключей для разрешения response, а для demo_ip_usage — переход к состоянию uploaded. Добавлен изолированный API-тест миграции и сохранности старых строк.
+
+## Проверка Response Labeling в текущем рабочем дереве
+
+TypeScript `tsc -b` и production `vite build` пройдены локально. Для build использован установленный Node runtime из Codex: системный Node macOS не загрузил нативный Rollup из-за подписи. Четыре изолированных API-теста `backend/tests/test_response.py` пройдены: миграция старой схемы с сохранением записи, ошибки JSONL/CSV, Unicode JSONL/CSV, импорт, повторный импорт, идемпотентное сохранение, Skip, Undo, JSONL/CSV экспорт KTO, demo-ограничение, базовые регрессии Preference и Video. В локальном браузере при 390×844 проверены выбор режима, импорт JSONL, карточка в обеих темах, GOOD, Skip, прогресс и лента, окно завершения, Continue reviewing и Undo. Физический iPhone не проверялся. Публикация отмечается отдельно по факту.
 
 ## Состояние и проверка этой ревизии
 

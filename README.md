@@ -1,6 +1,6 @@
 # DataSwipe
 
-DataSwipe is a mobile-first tool for preparing training datasets with swipe gestures. It supports video-frame classification and pairwise response preference labeling in one focused PWA.
+DataSwipe is a mobile-first tool for preparing training datasets with swipe gestures. It supports video-frame classification, pairwise preferences, and individual response labeling in one focused PWA.
 
 **Live app:** [dataswipe.digitalgardens.online](https://dataswipe.digitalgardens.online)
 
@@ -25,6 +25,13 @@ The public demo requires no registration or personal data. It accepts one source
 5. Exports only decided pairs as DPO-compatible JSONL or CSV with `prompt`, `chosen`, and `rejected` fields. Skipped and unlabeled records are excluded.
 6. Opens a dismissible completion summary at 100% while keeping every pair available for review and correction.
 
+### Response Labeling (KTO)
+
+1. Imports UTF-8 JSONL or CSV records with non-empty `prompt` and `completion` fields.
+2. Shows one prompt and one response per card. Swipe left for BAD or right for GOOD; buttons, Skip, Undo, navigation, and keyboard shortcuts are available.
+3. Exports only GOOD/BAD decisions as JSONL or CSV with `prompt,completion,label`. GOOD is boolean `true`, BAD is `false`; CSV uses lowercase `true`/`false`. Skip and unlabeled records are excluded.
+4. Opens the same dismissible completion summary used by Preference Labeling.
+
 Every decision is saved optimistically and synchronized with the backend. The mobile card view supports vertical reading of long responses without assigning Skip to a swipe gesture.
 
 The UI shows processing progress while the backend probes videos, extracts frames, and builds thumbnails. The next frame gradually appears under the current card during a swipe, so labeling remains visually continuous.
@@ -47,7 +54,7 @@ Reverse proxy
 - **Backend:** FastAPI, SQLite, FFmpeg/FFprobe, local persistent storage.
 - **Deployment:** Docker Compose behind Nginx or Caddy with HTTPS.
 - **Processing:** bounded background jobs with persisted progress and error state.
-- **Exports:** DPO JSONL/CSV for preferences; CSV/ZIP for video-frame datasets.
+- **Exports:** DPO JSONL/CSV for preferences; KTO JSONL/CSV for responses; CSV/ZIP for video-frame datasets.
 
 All dataset, frame, preference, decision, progress, and deletion-deadline records live in SQLite. Original videos, extracted frames, thumbnails, and generated archives live under the configured data directory. Mount that directory as a persistent volume in production.
 
@@ -56,7 +63,7 @@ All dataset, frame, preference, decision, progress, and deletion-deadline record
 DataSwipe has two access modes:
 
 - **Owner:** a single account configured through environment variables. The password is stored only as an Argon2id hash. Owner datasets use the normal configured upload and storage limits.
-- **Demo:** an anonymous, isolated session with one successful source-file upload up to 250 MB. It may be a video or a JSONL/CSV preference file. Demo sessions cannot read owner data or another demo session's data.
+- **Demo:** an anonymous, isolated session with one successful source-file upload up to 250 MB. It may be a video or a JSONL/CSV preference or response file. Demo sessions cannot read owner data or another demo session's data.
 
 Demo limits are enforced by the backend. Used IP addresses are stored as keyed HMAC fingerprints rather than plaintext addresses, and the history survives dataset cleanup and container restarts. Failed uploads or processing errors release the reservation so the visitor can retry.
 
@@ -120,6 +127,16 @@ JSONL uses one object per line:
 
 CSV uses the same three names as its header. A synthetic 24-pair file for manual testing is included at [`examples/preference-sample.jsonl`](examples/preference-sample.jsonl).
 
+## Import format for responses
+
+JSONL uses one object per line:
+
+```json
+{"prompt":"Почему небо голубое?","completion":"Из-за рассеяния солнечного света в атмосфере."}
+```
+
+CSV uses `prompt,completion` as its header. Both formats must be UTF-8 encoded.
+
 ## Controls
 
 ### Video frames
@@ -137,6 +154,13 @@ CSV uses the same three names as its header. A synthetic 24-pair file for manual
 - `J` / `K` — next / previous pair
 - `Cmd/Ctrl+Z` — undo the latest choice or Skip
 - `Skip` button — move on without a winner; the pair is omitted from training exports
+
+### Responses
+
+- `←` / `→` — BAD / GOOD
+- `J` / `K` — next / previous response
+- `Cmd/Ctrl+Z` — undo the latest label or Skip
+- `Skip` button — move on without a label; the response is omitted from training exports
 
 ## Production notes
 
