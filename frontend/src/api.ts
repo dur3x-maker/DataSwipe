@@ -24,7 +24,7 @@ export const api = {
   session: () => request<{role:'owner'|'demo'}>('/api/session'),
   datasets: () => request<Dataset[]>('/api/datasets'),
   dataset: (id:string) => request<Dataset>(`/api/datasets/${id}`),
-  create: (name:string, interval_sec:number, kind:Dataset['kind']) => request<Dataset>('/api/datasets', {method:'POST', body:JSON.stringify({name, interval_sec, kind})}),
+  create: (name:string, interval_sec:number, kind:Dataset['kind'], left_category?:string, right_category?:string) => request<Dataset>('/api/datasets', {method:'POST', body:JSON.stringify({name, interval_sec, kind, left_category, right_category})}),
   upload: (id:string, files:File[], onProgress:(n:number)=>void) => new Promise<void>((resolve,reject) => { const xhr = new XMLHttpRequest(); const data = new FormData(); files.forEach(f=>data.append('files',f)); xhr.open('POST',`/api/datasets/${id}/videos`); xhr.setRequestHeader('Authorization',`Bearer ${getToken()}`); xhr.upload.onprogress=e=>onProgress(e.lengthComputable ? e.loaded/e.total : 0); xhr.onload=()=>{if(xhr.status<300){resolve();return}let message='Upload failed';try{message=JSON.parse(xhr.responseText).detail||message}catch{}reject(new Error(message))}; xhr.onerror=()=>reject(new Error('Network error during upload')); xhr.send(data) }),
   process: (id:string) => request(`/api/datasets/${id}/process`, {method:'POST'}),
   frames: (id:string) => request<Frame[]>(`/api/datasets/${id}/frames`),

@@ -29,14 +29,14 @@ def init_db():
         db.executescript("""
         CREATE TABLE IF NOT EXISTS datasets (
             id TEXT PRIMARY KEY, name TEXT NOT NULL, interval_sec REAL NOT NULL,
-            kind TEXT NOT NULL DEFAULT 'video' CHECK(kind IN ('video','preference','response')),
+            kind TEXT NOT NULL DEFAULT 'video' CHECK(kind IN ('video','preference','response','classification')),
             status TEXT NOT NULL DEFAULT 'draft', progress REAL NOT NULL DEFAULT 0,
             processing_phase TEXT, stage_current INTEGER NOT NULL DEFAULT 0,
             stage_total INTEGER NOT NULL DEFAULT 0,
             owner_type TEXT NOT NULL DEFAULT 'owner',
             owner_id TEXT NOT NULL DEFAULT 'owner',
             error TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
-            delete_after TEXT
+            delete_after TEXT, left_category TEXT, right_category TEXT
         );
         CREATE TABLE IF NOT EXISTS videos (
             id TEXT PRIMARY KEY, dataset_id TEXT NOT NULL REFERENCES datasets(id) ON DELETE CASCADE,
@@ -92,6 +92,10 @@ def init_db():
             db.execute("ALTER TABLE datasets ADD COLUMN owner_type TEXT NOT NULL DEFAULT 'owner'")
         if "owner_id" not in columns:
             db.execute("ALTER TABLE datasets ADD COLUMN owner_id TEXT NOT NULL DEFAULT 'owner'")
+        if "left_category" not in columns:
+            db.execute("ALTER TABLE datasets ADD COLUMN left_category TEXT")
+        if "right_category" not in columns:
+            db.execute("ALTER TABLE datasets ADD COLUMN right_category TEXT")
         db.execute("CREATE INDEX IF NOT EXISTS idx_datasets_owner ON datasets(owner_type,owner_id,updated_at)")
         usage_sql = db.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='demo_ip_usage'").fetchone()[0]
         if "'uploaded'" not in usage_sql:
@@ -107,16 +111,17 @@ def init_db():
     # Existing databases have a CHECK constraint that predates response labeling.
     with sqlite3.connect(DB_PATH, timeout=30) as db:
         schema = db.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='datasets'").fetchone()[0]
-        if "CHECK(kind IN ('video','preference'))" in schema:
+        if "'classification'" not in schema and "CHECK(kind IN" in schema:
             db.execute("PRAGMA foreign_keys=OFF")
             db.execute("BEGIN IMMEDIATE")
             try:
                 columns = [row[1] for row in db.execute("PRAGMA table_info(datasets)")]
                 column_list = ",".join(columns)
-                db.execute(schema.replace("CREATE TABLE datasets", "CREATE TABLE datasets_response", 1).replace("'video','preference'", "'video','preference','response'", 1))
-                db.execute(f"INSERT INTO datasets_response ({column_list}) SELECT {column_list} FROM datasets")
+                expanded = schema.replace("'video','preference','response'", "'video','preference','response','classification'", 1) if "'response'" in schema else schema.replace("'video','preference'", "'video','preference','response','classification'", 1)
+                db.execute(expanded.replace("CREATE TABLE datasets", "CREATE TABLE datasets_new", 1))
+                db.execute(f"INSERT INTO datasets_new ({column_list}) SELECT {column_list} FROM datasets")
                 db.execute("DROP TABLE datasets")
-                db.execute("ALTER TABLE datasets_response RENAME TO datasets")
+                db.execute("ALTER TABLE datasets_new RENAME TO datasets")
                 db.execute("CREATE INDEX idx_datasets_owner ON datasets(owner_type,owner_id,updated_at)")
                 if db.execute("PRAGMA foreign_key_check").fetchone():
                     raise sqlite3.IntegrityError("Foreign key check failed after datasets migration")

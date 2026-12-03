@@ -11,6 +11,8 @@
 - [x] Preference UX fixes из локального e583786: выбор .jsonl без accept, окно завершения и доступная последняя карточка, MIME JSONL и нормализация Blob. Эквивалентное дерево файлов опубликовано на GitHub и production.
 - [x] PWA, светлая/тёмная темы, мобильный интерфейс, локальная очередь решений с повторной отправкой.
 
+- [x] Text Classification: UTF-8 JSONL/CSV с `text`, две неизменяемые категории, Skip/Undo, пересмотр и JSONL/CSV `text,label`. Локальные API-тесты, typecheck и build пройдены; публикация ожидает отдельного этапа.
+
 ## Ближайшие проверки и уточнения
 
 - [ ] Проверить production build и API в пригодной среде с Docker/FFmpeg; добавить постоянные тесты на импорт JSONL/CSV (включая Unicode и ошибки), demo-лимиты, сохранение, Undo, оба экспорта и миграции старой БД.
@@ -22,4 +24,4 @@
 
 ## Возможные следующие режимы — только после отдельного решения
 
-Image Labeling, Text Classification, Similarity Labeling, Multi-class, Video Clip Labeling и Audio Labeling обсуждались как варианты. Их входные/выходные форматы и приоритеты пока не являются API-контрактами. Не добавлять награды, streaks и обучение моделей. Bounding boxes и segmentation не планировать без отдельного решения.
+Image Labeling, Similarity Labeling, Multi-class, Video Clip Labeling и Audio Labeling обсуждались как варианты. Их входные/выходные форматы и приоритеты пока не являются API-контрактами. Не добавлять награды, streaks и обучение моделей. Bounding boxes и segmentation не планировать без отдельного решения.

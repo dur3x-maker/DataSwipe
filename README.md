@@ -1,6 +1,6 @@
 # DataSwipe
 
-DataSwipe is a mobile-first tool for preparing training datasets with swipe gestures. It supports video-frame classification, pairwise preferences, and individual response labeling in one focused PWA.
+DataSwipe is a mobile-first tool for preparing training datasets with swipe gestures. It supports video-frame classification, pairwise preferences, individual response labeling, and text classification in one focused PWA.
 
 **Live app:** [dataswipe.digitalgardens.online](https://dataswipe.digitalgardens.online)
 
@@ -32,6 +32,13 @@ The public demo requires no registration or personal data. It accepts one source
 3. Exports only GOOD/BAD decisions as JSONL or CSV with `prompt,completion,label`. GOOD is boolean `true`, BAD is `false`; CSV uses lowercase `true`/`false`. Skip and unlabeled records are excluded.
 4. Opens the same dismissible completion summary used by Preference Labeling.
 
+### Text Classification
+
+1. Imports UTF-8 JSONL or CSV records with a non-empty `text` field.
+2. Requires two distinct category names at dataset creation. Swipe left for the first category or right for the second; names remain fixed.
+3. Supports buttons, Skip, Undo, keyboard shortcuts, navigation, review, and the completion summary.
+4. Exports labeled records in original order as JSONL or CSV with `text,label`, using the exact category name. Skip and unlabeled records are excluded.
+
 Every decision is saved optimistically and synchronized with the backend. The mobile card view supports vertical reading of long responses without assigning Skip to a swipe gesture.
 
 The UI shows processing progress while the backend probes videos, extracts frames, and builds thumbnails. The next frame gradually appears under the current card during a swipe, so labeling remains visually continuous.
@@ -54,7 +61,7 @@ Reverse proxy
 - **Backend:** FastAPI, SQLite, FFmpeg/FFprobe, local persistent storage.
 - **Deployment:** Docker Compose behind Nginx or Caddy with HTTPS.
 - **Processing:** bounded background jobs with persisted progress and error state.
-- **Exports:** DPO JSONL/CSV for preferences; KTO JSONL/CSV for responses; CSV/ZIP for video-frame datasets.
+- **Exports:** DPO JSONL/CSV for preferences; KTO JSONL/CSV for responses; text,label JSONL/CSV for classification; CSV/ZIP for video-frame datasets.
 
 All dataset, frame, preference, decision, progress, and deletion-deadline records live in SQLite. Original videos, extracted frames, thumbnails, and generated archives live under the configured data directory. Mount that directory as a persistent volume in production.
 
@@ -63,7 +70,7 @@ All dataset, frame, preference, decision, progress, and deletion-deadline record
 DataSwipe has two access modes:
 
 - **Owner:** a single account configured through environment variables. The password is stored only as an Argon2id hash. Owner datasets use the normal configured upload and storage limits.
-- **Demo:** an anonymous, isolated session with one successful source-file upload up to 250 MB. It may be a video or a JSONL/CSV preference or response file. Demo sessions cannot read owner data or another demo session's data.
+- **Demo:** an anonymous, isolated session with one successful source-file upload up to 250 MB. It may be a video or a JSONL/CSV preference, response, or classification file. Demo sessions cannot read owner data or another demo session's data.
 
 Demo limits are enforced by the backend. Used IP addresses are stored as keyed HMAC fingerprints rather than plaintext addresses, and the history survives dataset cleanup and container restarts. Failed uploads or processing errors release the reservation so the visitor can retry.
 
@@ -137,6 +144,17 @@ JSONL uses one object per line:
 
 CSV uses `prompt,completion` as its header. Both formats must be UTF-8 encoded.
 
+## Import format for text classification
+
+JSONL uses one object per line:
+
+```json
+{"text":"Отличный сервис, рекомендую!"}
+{"text":"Ужасное качество обслуживания."}
+```
+
+CSV uses `text` as its header. Both formats must be UTF-8 encoded. Category names are entered when creating the dataset.
+
 ## Controls
 
 ### Video frames
@@ -161,6 +179,13 @@ CSV uses `prompt,completion` as its header. Both formats must be UTF-8 encoded.
 - `J` / `K` — next / previous response
 - `Cmd/Ctrl+Z` — undo the latest label or Skip
 - `Skip` button — move on without a label; the response is omitted from training exports
+
+### Text classification
+
+- `←` / `→` — first / second custom category
+- `J` / `K` — next / previous text
+- `Cmd/Ctrl+Z` — undo the latest label or Skip
+- `Skip` button — omit the text from training exports
 
 ## Production notes
 

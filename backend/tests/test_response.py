@@ -74,6 +74,39 @@ class ResponseApiTest(unittest.TestCase):
         self.assertEqual(len(self.client.get(f'/api/datasets/{dataset}/export.jsonl', headers=self.headers).text.splitlines()), 1)
         self.assertEqual(self.client.get(f'/api/datasets/{dataset}', headers=self.headers).json()['stats']['b'], 1)
 
+    def test_classification_import_export_and_undo(self):
+        for left, right in [('', 'POSITIVE'), ('same', 'same')]:
+            result = self.client.post('/api/datasets', json={'name': 'Invalid', 'kind': 'classification', 'left_category': left, 'right_category': right}, headers=self.headers)
+            self.assertEqual(result.status_code, 422)
+        created = self.client.post('/api/datasets', json={'name': 'Texts', 'kind': 'classification', 'left_category': 'НЕГАТИВ', 'right_category': 'ПОЗИТИВ'}, headers=self.headers)
+        self.assertEqual(created.status_code, 200, created.text)
+        dataset = created.json()['id']
+        self.assertEqual(created.json()['left_category'], 'НЕГАТИВ')
+        self.assertEqual(self.upload(dataset, 'bad.csv', b'wrong\nx\n').status_code, 400)
+        self.assertEqual(self.upload(dataset, 'bad.jsonl', b'{"text":" "}\n').status_code, 400)
+        self.assertEqual(self.upload(dataset, 'bad.jsonl', b'\xff').status_code, 400)
+        texts = ['  Отличный сервис, рекомендую!  ', 'Ужасное качество обслуживания.', 'Skip', 'Unlabeled']
+        content = ''.join(json.dumps({'text': text}, ensure_ascii=False) + '\n' for text in texts).encode()
+        self.assertEqual(self.upload(dataset, 'texts.jsonl', content).status_code, 200)
+        self.assertEqual(self.upload(dataset, 'again.jsonl', content).status_code, 409)
+        items = self.client.get(f'/api/datasets/{dataset}/preferences', headers=self.headers).json()
+        for item, choice, action in zip(items[:3], ['B', 'A', 'SKIP'], ['classification-1', 'classification-2', 'classification-3']):
+            path = f'/api/datasets/{dataset}/preferences/{item["id"]}/choice'
+            self.assertEqual(self.client.put(path, json={'choice': choice, 'action_id': action}, headers=self.headers).status_code, 200)
+        expected = [{'text': texts[0], 'label': 'ПОЗИТИВ'}, {'text': texts[1], 'label': 'НЕГАТИВ'}]
+        exported = self.client.get(f'/api/datasets/{dataset}/export.jsonl', headers=self.headers)
+        self.assertEqual([json.loads(line) for line in exported.text.splitlines()], expected)
+        csv_rows = list(csv.DictReader(io.StringIO(self.client.get(f'/api/datasets/{dataset}/export.csv', headers=self.headers).text)))
+        self.assertEqual(csv_rows, expected)
+        self.assertEqual(self.client.post(f'/api/datasets/{dataset}/undo', headers=self.headers).json()['choice'], 'UNLABELED')
+        self.assertEqual(self.client.post(f'/api/datasets/{dataset}/undo', headers=self.headers).json()['choice'], 'UNLABELED')
+        self.assertEqual(len(self.client.get(f'/api/datasets/{dataset}/export.jsonl', headers=self.headers).text.splitlines()), 1)
+        item = items[0]
+        self.assertEqual(self.client.put(f'/api/datasets/{dataset}/preferences/{item["id"]}/choice', json={'choice': 'A', 'action_id': 'classification-review'}, headers=self.headers).status_code, 200)
+        self.assertEqual(json.loads(self.client.get(f'/api/datasets/{dataset}/export.jsonl', headers=self.headers).text)['label'], 'НЕГАТИВ')
+        csv_dataset = self.client.post('/api/datasets', json={'name': 'CSV', 'kind': 'classification', 'left_category': 'лево', 'right_category': 'право'}, headers=self.headers).json()['id']
+        self.assertEqual(self.upload(csv_dataset, 'texts.csv', '\ufefftext\nПривет мир\n'.encode()).status_code, 200)
+
     def test_csv_import_and_existing_modes(self):
         response = self.create('response')
         self.assertEqual(self.upload(response, 'input.csv', '\ufeffprompt,completion\nПривет,Здравствуйте\n'.encode()).status_code, 200)
@@ -119,6 +152,35 @@ class ResponseApiTest(unittest.TestCase):
                 self.assertEqual(connection.execute("SELECT kind FROM datasets WHERE id='legacy'").fetchone()[0], 'preference')
                 self.assertEqual(connection.execute("SELECT prompt FROM preferences WHERE id='old-pair'").fetchone()[0], 'P')
                 connection.execute("INSERT INTO datasets(id,name,interval_sec,kind,created_at,updated_at) VALUES('new','Response',2,'response','now','now')")
+                self.assertEqual(connection.execute('PRAGMA foreign_key_check').fetchall(), [])
+            database.init_db()
+        finally:
+            database.DB_PATH = original_path
+
+    def test_response_schema_migration_to_classification(self):
+        from backend.app import db as database
+        original_path = database.DB_PATH
+        database.DB_PATH = Path(self.tmp.name) / 'response-schema.sqlite3'
+        try:
+            with sqlite3.connect(database.DB_PATH) as connection:
+                connection.executescript("""
+                    CREATE TABLE datasets (
+                        id TEXT PRIMARY KEY, name TEXT NOT NULL, interval_sec REAL NOT NULL,
+                        kind TEXT NOT NULL DEFAULT 'video' CHECK(kind IN ('video','preference','response')),
+                        status TEXT NOT NULL DEFAULT 'draft', progress REAL NOT NULL DEFAULT 0,
+                        processing_phase TEXT, stage_current INTEGER NOT NULL DEFAULT 0,
+                        stage_total INTEGER NOT NULL DEFAULT 0, owner_type TEXT NOT NULL DEFAULT 'owner',
+                        owner_id TEXT NOT NULL DEFAULT 'owner', error TEXT,
+                        created_at TEXT NOT NULL, updated_at TEXT NOT NULL, delete_after TEXT
+                    );
+                    INSERT INTO datasets(id,name,interval_sec,kind,created_at,updated_at)
+                        VALUES('kto','Existing response',2,'response','then','then');
+                """)
+            database.init_db()
+            with database.connect() as connection:
+                self.assertEqual(connection.execute("SELECT kind FROM datasets WHERE id='kto'").fetchone()[0], 'response')
+                self.assertEqual(connection.execute("SELECT left_category FROM datasets WHERE id='kto'").fetchone()[0], None)
+                connection.execute("INSERT INTO datasets(id,name,interval_sec,kind,created_at,updated_at,left_category,right_category) VALUES('new','Classification',2,'classification','now','now','ЛЕВО','ПРАВО')")
                 self.assertEqual(connection.execute('PRAGMA foreign_key_check').fetchall(), [])
             database.init_db()
         finally:

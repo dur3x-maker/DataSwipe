@@ -42,6 +42,8 @@ class DatasetBody(BaseModel):
     name: str = Field(min_length=1, max_length=80)
     interval_sec: float = Field(default=2, ge=0.25, le=3600)
     kind: str = "video"
+    left_category: str | None = None
+    right_category: str | None = None
 
 
 class LabelBody(BaseModel):
@@ -65,7 +67,7 @@ def dataset_or_404(db, dataset_id, auth: AuthContext):
 
 
 def stats(db, dataset):
-    if dataset["kind"] in {"preference", "response"}:
+    if dataset["kind"] in {"preference", "response", "classification"}:
         row = db.execute("SELECT COUNT(*) total, SUM(choice='A') a, SUM(choice='B') b, SUM(choice='SKIP') skipped, SUM(choice='UNLABELED') unlabeled FROM preferences WHERE dataset_id=?", (dataset["id"],)).fetchone()
         return {k: int(row[k] or 0) for k in ("total", "a", "b", "skipped", "unlabeled")}
     row = db.execute("SELECT COUNT(*) total, SUM(label='GOOD') good, SUM(label='BAD') bad, SUM(label='UNLABELED') unlabeled FROM frames WHERE dataset_id=?", (dataset["id"],)).fetchone()
@@ -108,8 +110,12 @@ def list_datasets(auth: AuthContext = Depends(require_auth)):
 
 @app.post("/api/datasets")
 def create_dataset(body: DatasetBody, auth: AuthContext = Depends(require_auth)):
-    if body.kind not in {"video", "preference", "response"}:
+    if body.kind not in {"video", "preference", "response", "classification"}:
         raise HTTPException(422, "Dataset kind must be video, preference, or response")
+    if body.kind == "classification" and (not body.left_category or not body.right_category or not body.left_category.strip() or not body.right_category.strip() or body.left_category.strip() == body.right_category.strip()):
+        raise HTTPException(422, "Two distinct category names are required")
+    if body.kind == "classification" and (len(body.left_category.strip()) > 80 or len(body.right_category.strip()) > 80):
+        raise HTTPException(422, "Category names must be at most 80 characters")
     dataset_id = uuid.uuid4().hex
     now = now_iso()
     root = settings.data_dir / "datasets" / dataset_id / "uploads"
@@ -119,7 +125,7 @@ def create_dataset(body: DatasetBody, auth: AuthContext = Depends(require_auth))
         if not auth.is_owner and db.execute("SELECT 1 FROM datasets WHERE owner_type='demo' AND owner_id=?", (auth.subject,)).fetchone():
             raise HTTPException(409, "This demo already has a dataset")
         root.mkdir(parents=True, exist_ok=True)
-        db.execute("INSERT INTO datasets(id,name,interval_sec,kind,owner_type,owner_id,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)", (dataset_id, body.name.strip(), body.interval_sec, body.kind, auth.role, auth.subject, now, now))
+        db.execute("INSERT INTO datasets(id,name,interval_sec,kind,owner_type,owner_id,created_at,updated_at,left_category,right_category) VALUES(?,?,?,?,?,?,?,?,?,?)", (dataset_id, body.name.strip(), body.interval_sec, body.kind, auth.role, auth.subject, now, now, body.left_category.strip() if body.kind == "classification" else None, body.right_category.strip() if body.kind == "classification" else None))
         return serialize_dataset(db, dataset_or_404(db, dataset_id, auth))
 
 
@@ -239,7 +245,7 @@ def parse_preference_file(filename: str, raw: bytes, kind: str = "preference") -
             records.append(validate_preference_record(record, f"line {line_number}", kind))
     elif extension == ".csv":
         reader = csv.DictReader(io.StringIO(text))
-        required = {"prompt", "completion"} if kind == "response" else {"prompt", "response_a", "response_b"}
+        required = {"text"} if kind == "classification" else {"prompt", "completion"} if kind == "response" else {"prompt", "response_a", "response_b"}
         if not reader.fieldnames or not required.issubset(reader.fieldnames):
             raise HTTPException(400, f"CSV must contain {', '.join(sorted(required))} columns")
         for row_number, record in enumerate(reader, 2):
@@ -255,12 +261,12 @@ def validate_preference_record(record, location: str, kind: str = "preference") 
     if not isinstance(record, dict):
         raise HTTPException(400, f"Preference record at {location} must be an object")
     values = []
-    for field in (("prompt", "completion") if kind == "response" else ("prompt", "response_a", "response_b")):
+    for field in (("text",) if kind == "classification" else ("prompt", "completion") if kind == "response" else ("prompt", "response_a", "response_b")):
         value = record.get(field)
         if not isinstance(value, str) or not value.strip():
             raise HTTPException(400, f"{field} at {location} must be a non-empty string")
-        values.append(value.strip())
-    return (values[0], values[1], "") if kind == "response" else tuple(values)
+        values.append(value if kind == "classification" else value.strip())
+    return (values[0], "", "") if kind == "classification" else (values[0], values[1], "") if kind == "response" else tuple(values)
 
 
 @app.post("/api/datasets/{dataset_id}/preferences/import")
@@ -274,7 +280,7 @@ async def import_preferences(dataset_id: str, file: UploadFile = File(...), auth
         if not auth.is_owner:
             db.execute("BEGIN IMMEDIATE")
         dataset = dataset_or_404(db, dataset_id, auth)
-        if dataset["kind"] not in {"preference", "response"}:
+        if dataset["kind"] not in {"preference", "response", "classification"}:
             raise HTTPException(400, "This dataset accepts video files")
         if dataset["status"] == "uploading":
             raise HTTPException(409, "An import is already in progress")
@@ -323,7 +329,7 @@ async def import_preferences(dataset_id: str, file: UploadFile = File(...), auth
 def list_preferences(dataset_id: str, auth: AuthContext = Depends(require_auth)):
     with connect() as db:
         dataset = dataset_or_404(db, dataset_id, auth)
-        if dataset["kind"] not in {"preference", "response"}:
+        if dataset["kind"] not in {"preference", "response", "classification"}:
             raise HTTPException(400, "This is a video dataset")
         rows = db.execute("SELECT id,position,prompt,response_a,response_b,choice,updated_at FROM preferences WHERE dataset_id=? ORDER BY position", (dataset_id,)).fetchall()
         return [dict(row) for row in rows]
@@ -335,7 +341,7 @@ def set_preference_choice(dataset_id: str, preference_id: str, body: PreferenceC
         raise HTTPException(422, "Choice must be A, B, SKIP, or UNLABELED")
     with connect() as db:
         dataset = dataset_or_404(db, dataset_id, auth)
-        if dataset["kind"] not in {"preference", "response"}:
+        if dataset["kind"] not in {"preference", "response", "classification"}:
             raise HTTPException(400, "This is a video dataset")
         existing_action = db.execute("SELECT new_choice FROM preference_history WHERE action_id=?", (body.action_id,)).fetchone()
         if existing_action:
@@ -396,7 +402,7 @@ def set_label(dataset_id: str, frame_id: str, body: LabelBody, auth: AuthContext
 def undo(dataset_id: str, auth: AuthContext = Depends(require_auth)):
     with connect() as db:
         dataset = dataset_or_404(db, dataset_id, auth)
-        if dataset["kind"] in {"preference", "response"}:
+        if dataset["kind"] in {"preference", "response", "classification"}:
             action = db.execute("SELECT * FROM preference_history WHERE dataset_id=? ORDER BY id DESC LIMIT 1", (dataset_id,)).fetchone()
             if not action:
                 raise HTTPException(409, "Nothing to undo")
@@ -439,9 +445,14 @@ def response_export_rows(db, dataset_id):
             for row in db.execute("SELECT prompt,response_a,choice FROM preferences WHERE dataset_id=? AND choice IN ('A','B') ORDER BY position", (dataset_id,))]
 
 
+def classification_export_rows(db, dataset):
+    return [{"text": row["prompt"], "label": dataset["left_category"] if row["choice"] == "A" else dataset["right_category"]}
+            for row in db.execute("SELECT prompt,choice FROM preferences WHERE dataset_id=? AND choice IN ('A','B') ORDER BY position", (dataset["id"],))]
+
+
 def make_preference_csv(rows, kind="preference"):
     output = io.StringIO()
-    writer = csv.DictWriter(output, fieldnames=["prompt", "completion", "label"] if kind == "response" else ["prompt", "chosen", "rejected"])
+    writer = csv.DictWriter(output, fieldnames=["text", "label"] if kind == "classification" else ["prompt", "completion", "label"] if kind == "response" else ["prompt", "chosen", "rejected"])
     writer.writeheader()
     writer.writerows(({**row, "label": str(row["label"]).lower()} for row in rows) if kind == "response" else rows)
     return output.getvalue()
@@ -457,7 +468,7 @@ def arm_deletion(dataset_id: str):
 def export_csv(dataset_id: str, background_tasks: BackgroundTasks, auth: AuthContext = Depends(require_auth)):
     with connect() as db:
         dataset = dataset_or_404(db, dataset_id, auth)
-        content = make_preference_csv(preference_export_rows(db, dataset_id)) if dataset["kind"] == "preference" else make_preference_csv(response_export_rows(db, dataset_id), "response") if dataset["kind"] == "response" else make_csv(export_rows(db, dataset_id))
+        content = make_preference_csv(preference_export_rows(db, dataset_id)) if dataset["kind"] == "preference" else make_preference_csv(response_export_rows(db, dataset_id), "response") if dataset["kind"] == "response" else make_preference_csv(classification_export_rows(db, dataset), "classification") if dataset["kind"] == "classification" else make_csv(export_rows(db, dataset_id))
     background_tasks.add_task(arm_deletion, dataset_id)
     return StreamingResponse(iter([content.encode()]), media_type="text/csv", headers={"Content-Disposition": f'attachment; filename="dataswipe-{dataset_id[:8]}.csv"'})
 
@@ -466,9 +477,9 @@ def export_csv(dataset_id: str, background_tasks: BackgroundTasks, auth: AuthCon
 def export_jsonl(dataset_id: str, background_tasks: BackgroundTasks, auth: AuthContext = Depends(require_auth)):
     with connect() as db:
         dataset = dataset_or_404(db, dataset_id, auth)
-        if dataset["kind"] not in {"preference", "response"}:
+        if dataset["kind"] not in {"preference", "response", "classification"}:
             raise HTTPException(400, "JSONL export is available for text datasets")
-        rows = response_export_rows(db, dataset_id) if dataset["kind"] == "response" else preference_export_rows(db, dataset_id)
+        rows = classification_export_rows(db, dataset) if dataset["kind"] == "classification" else response_export_rows(db, dataset_id) if dataset["kind"] == "response" else preference_export_rows(db, dataset_id)
         content = "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in rows)
     background_tasks.add_task(arm_deletion, dataset_id)
     return StreamingResponse(iter([content.encode()]), media_type="application/jsonl", headers={"Content-Disposition": f'attachment; filename="dataswipe-{dataset_id[:8]}.jsonl"'})
