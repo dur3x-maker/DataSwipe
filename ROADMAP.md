@@ -11,7 +11,7 @@
 - [x] Preference UX fixes из локального e583786: выбор .jsonl без accept, окно завершения и доступная последняя карточка, MIME JSONL и нормализация Blob. Эквивалентное дерево файлов опубликовано на GitHub и production.
 - [x] PWA, светлая/тёмная темы, мобильный интерфейс, локальная очередь решений с повторной отправкой.
 
-- [x] Text Classification: UTF-8 JSONL/CSV с `text`, две неизменяемые категории, Skip/Undo, пересмотр и JSONL/CSV `text,label`. Локальные API-тесты, typecheck и build пройдены; публикация ожидает отдельного этапа.
+- [x] Text Classification: UTF-8 JSONL/CSV с `text`, две неизменяемые категории, Skip/Undo, пересмотр и JSONL/CSV `text,label`. Локальные API-тесты, typecheck, build, viewport 390×844 и обе темы проверены; production опубликован после резервного копирования.
 
 ## Ближайшие проверки и уточнения
 
