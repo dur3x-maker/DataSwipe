@@ -1,5 +1,10 @@
 # DataSwipe — история изменений
 
+## 2026-12-07 — публикация Item Transition в GitHub
+
+- Дерево локального коммита `eaad641` опубликовано в GitHub `main` как `7d99f11`. SHA дерева совпали.
+- Это же дерево развернули на production 6 декабря. Перед переключением сохранили код и данные в `/var/backups/dataswipe/item-transition-20261206-eaad641`. Миграция SQLite прошла проверку на копии и на рабочей БД, публичный `/api/health` ответил 200.
+
 ## 2026-12-06 — Item Transition Detection
 
 - Под Video Frame Labeling появился выбор Frame Quality или Item Transition. Новый режим генерирует кандидатов с заданным шагом и принимает подготовленные кандидаты SecondHand Factory через JSON/CSV.
