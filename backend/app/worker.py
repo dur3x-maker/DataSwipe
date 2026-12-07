@@ -158,7 +158,9 @@ async def cleanup_loop():
     while True:
         try:
             with connect() as db:
-                due = db.execute("SELECT id,owner_type,owner_id FROM datasets WHERE delete_after IS NOT NULL AND delete_after <= ? AND status != 'processing'", (now_iso(),)).fetchall()
+                due = db.execute("""SELECT id,owner_type,owner_id FROM datasets
+                    WHERE delete_after IS NOT NULL AND delete_after <= ? AND status != 'processing'
+                    AND NOT (kind='item_transition' AND status IN ('uploading','queued'))""", (now_iso(),)).fetchall()
             for row in due:
                 if row["id"] in active_downloads:
                     continue

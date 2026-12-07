@@ -1,7 +1,9 @@
 import asyncio
 import csv
+import hashlib
 import io
 import json
+import re
 import shutil
 import uuid
 import zipfile
@@ -10,11 +12,12 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from fastapi import BackgroundTasks, Depends, FastAPI, File, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, StreamingResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, StrictInt
+from . import transitions
 from .auth import AuthContext, consume_demo_reservation, ensure_demo_reservation, login, mark_demo_uploaded, release_demo_reservation, require_auth, start_demo
 from .config import settings
 from .db import connect, init_db, now_iso
-from .worker import active_downloads, cleanup_loop, process_dataset
+from .worker import active_downloads, cleanup_loop, process_dataset, semaphore
 
 
 ALLOWED_EXTENSIONS = {".mp4", ".mov", ".m4v", ".webm", ".avi", ".mkv"}
@@ -25,6 +28,9 @@ PREFERENCE_EXTENSIONS = {".jsonl", ".csv"}
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     init_db()
+    with connect() as db:
+        db.execute("""UPDATE datasets SET status='error',error='Preparation interrupted. Try again.'
+            WHERE kind='item_transition' AND status IN ('uploading','queued','processing')""")
     cleanup = asyncio.create_task(cleanup_loop())
     yield
     cleanup.cancel()
@@ -56,6 +62,12 @@ class PreferenceChoiceBody(BaseModel):
     action_id: str = Field(min_length=8, max_length=100)
 
 
+class TransitionBody(BaseModel):
+    label: str
+    refined_ms: StrictInt | None = None
+    action_id: str = Field(min_length=8, max_length=100)
+
+
 def dataset_or_404(db, dataset_id, auth: AuthContext):
     row = db.execute(
         "SELECT * FROM datasets WHERE id=? AND owner_type=? AND owner_id=?",
@@ -67,6 +79,10 @@ def dataset_or_404(db, dataset_id, auth: AuthContext):
 
 
 def stats(db, dataset):
+    if dataset["kind"] == "item_transition":
+        row = db.execute("""SELECT COUNT(*) total, SUM(label='UNLABELED') unlabeled,
+            SUM(label='SKIP') skipped FROM transition_cards WHERE dataset_id=?""", (dataset["id"],)).fetchone()
+        return {key: int(row[key] or 0) for key in ("total", "unlabeled", "skipped")}
     if dataset["kind"] in {"preference", "response", "classification"}:
         row = db.execute("SELECT COUNT(*) total, SUM(choice='A') a, SUM(choice='B') b, SUM(choice='SKIP') skipped, SUM(choice='UNLABELED') unlabeled FROM preferences WHERE dataset_id=?", (dataset["id"],)).fetchone()
         return {k: int(row[k] or 0) for k in ("total", "a", "b", "skipped", "unlabeled")}
@@ -77,7 +93,7 @@ def stats(db, dataset):
 def serialize_dataset(db, row):
     result = dict(row)
     result["stats"] = stats(db, row)
-    result["videos"] = [] if row["kind"] != "video" else [dict(x) for x in db.execute("SELECT id,original_name,duration_sec,width,height,size_bytes,status,error FROM videos WHERE dataset_id=? ORDER BY created_at", (row["id"],))]
+    result["videos"] = [] if row["kind"] not in {"video", "item_transition"} else [dict(x) for x in db.execute("SELECT id,original_name,duration_sec,width,height,size_bytes,status,error FROM videos WHERE dataset_id=? ORDER BY created_at", (row["id"],))]
     return result
 
 
@@ -110,8 +126,10 @@ def list_datasets(auth: AuthContext = Depends(require_auth)):
 
 @app.post("/api/datasets")
 def create_dataset(body: DatasetBody, auth: AuthContext = Depends(require_auth)):
-    if body.kind not in {"video", "preference", "response", "classification"}:
-        raise HTTPException(422, "Dataset kind must be video, preference, or response")
+    if body.kind not in {"video", "preference", "response", "classification", "item_transition"}:
+        raise HTTPException(422, "Unknown dataset kind")
+    if body.kind == "item_transition" and (body.interval_sec < 1 or not float(body.interval_sec).is_integer()):
+        raise HTTPException(422, "Candidate step must be a whole number of seconds")
     if body.kind == "classification" and (not body.left_category or not body.right_category or not body.left_category.strip() or not body.right_category.strip() or body.left_category.strip() == body.right_category.strip()):
         raise HTTPException(422, "Two distinct category names are required")
     if body.kind == "classification" and (len(body.left_category.strip()) > 80 or len(body.right_category.strip()) > 80):
@@ -143,17 +161,20 @@ async def upload_videos(dataset_id: str, files: list[UploadFile] = File(...), au
             release_demo_reservation(auth.subject)
             raise HTTPException(400, "Demo accepts exactly one video")
     with connect() as db:
-        if not auth.is_owner:
-            db.execute("BEGIN IMMEDIATE")
+        db.execute("BEGIN IMMEDIATE")
         dataset = dataset_or_404(db, dataset_id, auth)
-        if dataset["kind"] != "video":
+        is_transition = dataset["kind"] == "item_transition"
+        if dataset["kind"] not in {"video", "item_transition"}:
             raise HTTPException(400, "This dataset accepts a JSONL or CSV preference file")
+        if is_transition and dataset["status"] in {"uploading", "queued", "processing", "ready"}:
+            raise HTTPException(409, "This dataset is busy or already prepared")
         video_count = db.execute("SELECT COUNT(*) FROM videos WHERE dataset_id=?", (dataset_id,)).fetchone()[0]
         if not auth.is_owner:
             if dataset["status"] == "uploading":
                 raise HTTPException(409, "A demo upload is already in progress")
             if video_count:
                 raise HTTPException(409, "Demo accepts only one uploaded video")
+        if is_transition or not auth.is_owner:
             db.execute("UPDATE datasets SET status='uploading',updated_at=? WHERE id=?", (now_iso(), dataset_id))
     uploaded = []
     try:
@@ -168,6 +189,7 @@ async def upload_videos(dataset_id: str, files: list[UploadFile] = File(...), au
             stored_name = video_id + extension
             destination = settings.data_dir / "datasets" / dataset_id / "uploads" / stored_name
             total = 0
+            digest = hashlib.sha256() if is_transition else None
             with destination.open("wb") as output:
                 while chunk := await file.read(1024 * 1024):
                     total += len(chunk)
@@ -177,21 +199,33 @@ async def upload_videos(dataset_id: str, files: list[UploadFile] = File(...), au
                     if used_bytes + total > settings.max_disk_bytes:
                         raise HTTPException(507, "Server storage limit reached")
                     output.write(chunk)
+                    if digest is not None:
+                        digest.update(chunk)
             with connect() as db:
-                db.execute("INSERT INTO videos(id,dataset_id,original_name,stored_name,size_bytes,created_at) VALUES(?,?,?,?,?,?)", (video_id, dataset_id, Path(file.filename or "video").name[:200], stored_name, total, now_iso()))
+                db.execute("INSERT INTO videos(id,dataset_id,original_name,stored_name,size_bytes,created_at,sha256) VALUES(?,?,?,?,?,?,?)", (video_id, dataset_id, Path(file.filename or "video").name[:200], stored_name, total, now_iso(), digest.hexdigest() if digest is not None else None))
                 demo_deadline = (datetime.now(timezone.utc) + timedelta(seconds=settings.retention_seconds)).isoformat() if not auth.is_owner else None
-                db.execute("UPDATE datasets SET status='draft',delete_after=COALESCE(delete_after,?),updated_at=? WHERE id=?", (demo_deadline, now_iso(), dataset_id))
+                db.execute("UPDATE datasets SET status=?,delete_after=COALESCE(delete_after,?),updated_at=? WHERE id=?", ("uploading" if is_transition else "draft", demo_deadline, now_iso(), dataset_id))
             if not auth.is_owner:
                 mark_demo_uploaded(auth.subject)
             uploaded.append({"id": video_id, "name": file.filename, "size_bytes": total})
     except Exception:
         if 'destination' in locals():
             destination.unlink(missing_ok=True)
+        if is_transition:
+            with connect() as db:
+                for video in uploaded:
+                    old = db.execute("SELECT stored_name FROM videos WHERE id=?", (video["id"],)).fetchone()
+                    (settings.data_dir / "datasets" / dataset_id / "uploads" / old["stored_name"]).unlink(missing_ok=True)
+                    db.execute("DELETE FROM videos WHERE id=?", (video["id"],))
+                db.execute("UPDATE datasets SET status='draft' WHERE id=?", (dataset_id,))
         if not auth.is_owner:
             with connect() as db:
                 db.execute("UPDATE datasets SET status='draft',updated_at=? WHERE id=? AND owner_type='demo' AND owner_id=?", (now_iso(), dataset_id, auth.subject))
             release_demo_reservation(auth.subject)
         raise
+    if is_transition:
+        with connect() as db:
+            db.execute("UPDATE datasets SET status='draft',error=NULL WHERE id=?", (dataset_id,))
     return uploaded
 
 
@@ -225,6 +259,116 @@ def list_frames(dataset_id: str, auth: AuthContext = Depends(require_auth)):
             raise HTTPException(400, "This is a preference dataset")
         rows = db.execute("SELECT id,video_id,frame_index,filename,timestamp_sec,label,updated_at FROM frames WHERE dataset_id=? ORDER BY video_id,frame_index", (dataset_id,)).fetchall()
         return [dict(r) for r in rows]
+
+
+def transition_dataset(db, dataset_id, auth, ready=True):
+    dataset = dataset_or_404(db, dataset_id, auth)
+    if dataset["kind"] != "item_transition":
+        raise HTTPException(400, "This is not an Item Transition dataset")
+    if ready and dataset["status"] != "ready":
+        raise HTTPException(409, "Candidate preparation is incomplete")
+    return dataset
+
+
+async def prepare_transitions(dataset_id, manifest):
+    async with semaphore:
+        await asyncio.to_thread(transitions.prepare_dataset, dataset_id, manifest)
+
+
+@app.post("/api/datasets/{dataset_id}/transitions/process")
+async def start_transitions(dataset_id: str, background_tasks: BackgroundTasks,
+                            manifest: UploadFile | None = File(None), auth: AuthContext = Depends(require_auth)):
+    with connect() as db:
+        transition_dataset(db, dataset_id, auth, ready=False)
+    candidates = None
+    if manifest is not None:
+        if not auth.is_owner:
+            raise HTTPException(403, "Demo accepts one source video. Manifest import requires an owner account.")
+        raw = await manifest.read(transitions.MAX_MANIFEST_BYTES + 1)
+        if len(raw) > transitions.MAX_MANIFEST_BYTES:
+            raise HTTPException(413, "Candidate manifest exceeds 10 MiB")
+        try:
+            candidates = transitions.parse_manifest(manifest.filename or "", raw)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+    if not auth.is_owner:
+        ensure_demo_reservation(auth.subject)
+    with connect() as db:
+        db.execute("BEGIN IMMEDIATE")
+        dataset = transition_dataset(db, dataset_id, auth, ready=False)
+        if dataset["status"] in {"ready", "queued", "processing"}:
+            return {"status": dataset["status"]}
+        if dataset["status"] == "uploading":
+            raise HTTPException(409, "Wait for video upload to finish")
+        if not db.execute("SELECT id FROM videos WHERE dataset_id=? LIMIT 1", (dataset_id,)).fetchone():
+            raise HTTPException(400, "Upload at least one video")
+        db.execute("UPDATE datasets SET status='queued',progress=0,error=NULL,updated_at=? WHERE id=?",
+                   (now_iso(), dataset_id))
+    background_tasks.add_task(prepare_transitions, dataset_id, candidates)
+    return {"status": "queued"}
+
+
+@app.get("/api/datasets/{dataset_id}/transitions")
+def list_transitions(dataset_id: str, auth: AuthContext = Depends(require_auth)):
+    with connect() as db:
+        transition_dataset(db, dataset_id, auth)
+        return transitions.card_rows(db, dataset_id)
+
+
+@app.put("/api/datasets/{dataset_id}/transitions/{card_id}/decision")
+def transition_decision(dataset_id: str, card_id: str, body: TransitionBody,
+                        auth: AuthContext = Depends(require_auth)):
+    if body.label not in (*transitions.CLASSES, "SKIP"):
+        raise HTTPException(422, "Invalid transition label")
+    if body.refined_ms is not None and body.label != "NEW_ITEM":
+        raise HTTPException(422, "Only NEW_ITEM can have a refined boundary")
+    with connect() as db:
+        db.execute("BEGIN IMMEDIATE")
+        transition_dataset(db, dataset_id, auth)
+        card = db.execute("SELECT * FROM transition_cards WHERE id=? AND dataset_id=?",
+                          (card_id, dataset_id)).fetchone()
+        if not card:
+            raise HTTPException(404, "Transition card not found")
+        action = db.execute("SELECT card_id FROM transition_history WHERE dataset_id=? AND action_id=?",
+                            (dataset_id, body.action_id)).fetchone()
+        if action:
+            if action["card_id"] != card_id:
+                raise HTTPException(409, "Action already used")
+            return {"saved": True}
+        if body.refined_ms is not None and not card["clip_start_ms"] <= body.refined_ms < card["clip_end_ms"]:
+            raise HTTPException(422, "Refined boundary must be inside the clip")
+        db.execute("""INSERT INTO transition_history(dataset_id,card_id,previous_label,previous_refined_ms,action_id)
+                      VALUES(?,?,?,?,?)""", (dataset_id, card_id, card["label"], card["refined_ms"], body.action_id))
+        db.execute("UPDATE transition_cards SET label=?,refined_ms=? WHERE id=?",
+                   (body.label, body.refined_ms, card_id))
+        db.execute("UPDATE datasets SET updated_at=?,delete_after=CASE WHEN owner_type='owner' THEN NULL ELSE delete_after END WHERE id=?",
+                   (now_iso(), dataset_id))
+    return {"saved": True}
+
+
+@app.get("/api/datasets/{dataset_id}/transition-frames/{filename}")
+def transition_image(dataset_id: str, filename: str, auth: AuthContext = Depends(require_auth)):
+    with connect() as db:
+        transition_dataset(db, dataset_id, auth)
+    if not re.fullmatch(r"[a-f0-9]{32}_[0-9]{8}\.jpg", filename):
+        raise HTTPException(404)
+    path = settings.data_dir / "datasets" / dataset_id / "transition-frames" / filename
+    if not path.is_file():
+        raise HTTPException(404)
+    return FileResponse(path, media_type="image/jpeg", headers={"Cache-Control": "private, max-age=86400"})
+
+
+@app.api_route("/api/datasets/{dataset_id}/videos/{video_id}/playback", methods=["GET", "HEAD"])
+def transition_playback(dataset_id: str, video_id: str, auth: AuthContext = Depends(require_auth)):
+    with connect() as db:
+        transition_dataset(db, dataset_id, auth)
+        video = db.execute("SELECT stored_name,playback_name FROM videos WHERE id=? AND dataset_id=?",
+                           (video_id, dataset_id)).fetchone()
+    if not video or not video["playback_name"]:
+        raise HTTPException(404, "Video not found")
+    folder = "uploads" if video["playback_name"] == video["stored_name"] else "playback"
+    path = settings.data_dir / "datasets" / dataset_id / folder / video["playback_name"]
+    return FileResponse(path, media_type="video/mp4", headers={"Cache-Control": "private, no-store"})
 
 
 def parse_preference_file(filename: str, raw: bytes, kind: str = "preference") -> list[tuple[str, str, str]]:
@@ -401,7 +545,18 @@ def set_label(dataset_id: str, frame_id: str, body: LabelBody, auth: AuthContext
 @app.post("/api/datasets/{dataset_id}/undo")
 def undo(dataset_id: str, auth: AuthContext = Depends(require_auth)):
     with connect() as db:
+        db.execute("BEGIN IMMEDIATE")
         dataset = dataset_or_404(db, dataset_id, auth)
+        if dataset["kind"] == "item_transition":
+            action = db.execute("SELECT * FROM transition_history WHERE dataset_id=? AND undone=0 ORDER BY id DESC LIMIT 1",
+                                (dataset_id,)).fetchone()
+            if not action:
+                raise HTTPException(409, "Nothing to undo")
+            db.execute("UPDATE transition_cards SET label=?,refined_ms=? WHERE id=?",
+                       (action["previous_label"], action["previous_refined_ms"], action["card_id"]))
+            db.execute("UPDATE transition_history SET undone=1 WHERE id=?", (action["id"],))
+            return {"card_id": action["card_id"], "label": action["previous_label"],
+                    "refined_ms": action["previous_refined_ms"]}
         if dataset["kind"] in {"preference", "response", "classification"}:
             action = db.execute("SELECT * FROM preference_history WHERE dataset_id=? ORDER BY id DESC LIMIT 1", (dataset_id,)).fetchone()
             if not action:
@@ -468,6 +623,8 @@ def arm_deletion(dataset_id: str):
 def export_csv(dataset_id: str, background_tasks: BackgroundTasks, auth: AuthContext = Depends(require_auth)):
     with connect() as db:
         dataset = dataset_or_404(db, dataset_id, auth)
+        if dataset["kind"] == "item_transition":
+            raise HTTPException(400, "Item Transition exports as ZIP")
         content = make_preference_csv(preference_export_rows(db, dataset_id)) if dataset["kind"] == "preference" else make_preference_csv(response_export_rows(db, dataset_id), "response") if dataset["kind"] == "response" else make_preference_csv(classification_export_rows(db, dataset), "classification") if dataset["kind"] == "classification" else make_csv(export_rows(db, dataset_id))
     background_tasks.add_task(arm_deletion, dataset_id)
     return StreamingResponse(iter([content.encode()]), media_type="text/csv", headers={"Content-Disposition": f'attachment; filename="dataswipe-{dataset_id[:8]}.csv"'})
@@ -488,13 +645,38 @@ def export_jsonl(dataset_id: str, background_tasks: BackgroundTasks, auth: AuthC
 @app.get("/api/datasets/{dataset_id}/export.zip")
 def export_zip(dataset_id: str, background_tasks: BackgroundTasks, auth: AuthContext = Depends(require_auth)):
     root = settings.data_dir / "datasets" / dataset_id
-    exports = root / "exports"; exports.mkdir(exist_ok=True)
-    archive = exports / "dataset.zip"
     with connect() as db:
         dataset_row = dataset_or_404(db, dataset_id, auth)
-        if dataset_row["kind"] != "video":
+        if dataset_row["kind"] == "item_transition":
+            transition_dataset(db, dataset_id, auth)
+            cards = transitions.card_rows(db, dataset_id, training_only=True)
+        elif dataset_row["kind"] == "video":
+            dataset = serialize_dataset(db, dataset_row); rows = export_rows(db, dataset_id)
+        else:
             raise HTTPException(400, "ZIP export is available for video datasets")
-        dataset = serialize_dataset(db, dataset_row); rows = export_rows(db, dataset_id)
+    exports = root / "exports"; exports.mkdir(exist_ok=True)
+    if dataset_row["kind"] == "item_transition":
+        if dataset_id in active_downloads:
+            raise HTTPException(409, "Export already in progress")
+        archive = exports / f"{uuid.uuid4().hex}.zip"
+        active_downloads.add(dataset_id)
+        try:
+            transitions.export_archive(archive, root / "transition-frames", dataset_id, cards)
+        except Exception:
+            archive.unlink(missing_ok=True)
+            active_downloads.discard(dataset_id)
+            raise
+
+        def finish_export():
+            try:
+                arm_deletion(dataset_id)
+            finally:
+                archive.unlink(missing_ok=True)
+                active_downloads.discard(dataset_id)
+
+        background_tasks.add_task(finish_export)
+        return FileResponse(archive, filename=f"dataswipe-{dataset_id[:8]}.zip", background=background_tasks)
+    archive = exports / "dataset.zip"
     manifest = {"format_version": 1, "dataset": {"id": dataset_id, "name": dataset["name"], "interval_sec": dataset["interval_sec"], "created_at": dataset["created_at"]}, "videos": dataset["videos"], "statistics": dataset["stats"], "structure": {"frames": "frames/", "labels": "labels.csv"}}
     active_downloads.add(dataset_id)
     try:
@@ -522,7 +704,8 @@ def cancel_deletion(dataset_id: str, auth: AuthContext = Depends(require_auth)):
 def delete_dataset(dataset_id: str, auth: AuthContext = Depends(require_auth)):
     with connect() as db:
         row = dataset_or_404(db, dataset_id, auth)
-        if row["status"] == "processing" or dataset_id in active_downloads:
+        busy = {"uploading", "queued", "processing"} if row["kind"] == "item_transition" else {"processing"}
+        if row["status"] in busy or dataset_id in active_downloads:
             raise HTTPException(409, "Dataset is busy")
         db.execute("DELETE FROM label_history WHERE dataset_id=?", (dataset_id,))
         db.execute("DELETE FROM preference_history WHERE dataset_id=?", (dataset_id,))

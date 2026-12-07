@@ -1,6 +1,6 @@
 # DataSwipe
 
-DataSwipe is a mobile-first tool for preparing training datasets with swipe gestures. It supports video-frame classification, pairwise preferences, individual response labeling, and text classification in one focused PWA.
+DataSwipe is a mobile-first tool for preparing training datasets with swipe gestures. It supports video-frame quality, item transitions, pairwise preferences, individual response labeling, and text classification.
 
 **Live app:** [dataswipe.digitalgardens.online](https://dataswipe.digitalgardens.online)
 
@@ -10,11 +10,22 @@ The public demo requires no registration or personal data. It accepts one source
 
 ### Video Frame Labeling
 
+Choose **Frame Quality** for individual frames or **Item Transition** for product boundaries.
+
+#### Frame Quality
+
 1. Accepts common video formats such as MP4, MOV, WebM, AVI, and MKV.
 2. Uses FFmpeg to inspect each video and extract JPEG frames at a configurable interval.
 3. Generates lightweight thumbnails for a responsive mobile labeling interface.
 4. Classifies frames as `GOOD` or `BAD` with swipes, buttons, or keyboard shortcuts.
 5. Exports `labels.csv` or a ZIP containing frames, labels, and a machine-readable manifest.
+
+#### Item Transition
+
+1. Upload videos and generate candidates at the selected step (2 seconds by default), or upload videos with a JSON/CSV candidate manifest. Demo supports automatic generation from one video.
+2. Compare up to three frames one second apart on each side, read the optional transcript, and play an eight-second clip with sound (shorter if the source is shorter). Use the clip timeline to set or reset the boundary for **New item**.
+3. Swipe right for **New item** and left for **Same item**. Use **No product**, **Uncertain**, **Skip**, or **Undo** as needed. Turning, measuring, folding, showing a tag, or briefly taking the same item off-screen are **Same item** unless the item being demonstrated changes.
+4. Download a ZIP containing JPEGs, `labels.csv`, and `manifest.json` (schema version 1). The ZIP includes all four classes and omits skipped and unlabeled candidates. The CSV and JSON use integer milliseconds. Group training splits by `video_sha256` to keep cards from the same source together.
 
 ### Preference Labeling
 
@@ -124,6 +135,28 @@ npm install
 npm run dev
 ```
 
+## Import format for item transitions
+
+Use the uploaded video's filename, including its extension, as `video_id`. Use a unique `external_candidate_id` for every candidate. `candidate_ms` is measured from the beginning of the uploaded video. `source` describes how the candidate was selected. `transcript` is optional. DataSwipe calculates each source's SHA-256 from the uploaded bytes.
+
+```json
+{
+  "schema_version": 1,
+  "candidates": [
+    {"video_id":"review.mp4","candidate_ms":12500,"external_candidate_id":"shf-17","source":"shf","transcript":"Next is a jacket."}
+  ]
+}
+```
+
+The UTF-8 CSV equivalent is:
+
+```csv
+video_id,candidate_ms,external_candidate_id,source,transcript
+review.mp4,12500,shf-17,shf,Next is a jacket.
+```
+
+Item Transition requires FFprobe in addition to FFmpeg.
+
 ## Import format for preferences
 
 JSONL uses one object per line:
@@ -164,6 +197,14 @@ CSV uses `text` as its header. Both formats must be UTF-8 encoded. Category name
 - `J` / `K` — next / previous frame
 - `Backspace` or `0` — clear the current label
 - `Cmd/Ctrl+Z` — undo
+
+### Item transitions
+
+- `←` / `→` — **Same item** / **New item**
+- `1` / `2` — **No product** / **Uncertain**
+- `S` — Skip
+- `J` / `K` — next / previous candidate
+- `Cmd/Ctrl+Z` — undo the latest decision or boundary edit
 
 ### Preferences
 

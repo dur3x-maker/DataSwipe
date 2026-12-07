@@ -29,7 +29,7 @@ def init_db():
         db.executescript("""
         CREATE TABLE IF NOT EXISTS datasets (
             id TEXT PRIMARY KEY, name TEXT NOT NULL, interval_sec REAL NOT NULL,
-            kind TEXT NOT NULL DEFAULT 'video' CHECK(kind IN ('video','preference','response','classification')),
+            kind TEXT NOT NULL DEFAULT 'video' CHECK(kind IN ('video','preference','response','classification','item_transition')),
             status TEXT NOT NULL DEFAULT 'draft', progress REAL NOT NULL DEFAULT 0,
             processing_phase TEXT, stage_current INTEGER NOT NULL DEFAULT 0,
             stage_total INTEGER NOT NULL DEFAULT 0,
@@ -65,6 +65,23 @@ def init_db():
             updated_at TEXT NOT NULL, UNIQUE(dataset_id, position)
         );
         CREATE INDEX IF NOT EXISTS idx_preferences_dataset ON preferences(dataset_id, position);
+        CREATE TABLE IF NOT EXISTS transition_cards (
+            id TEXT PRIMARY KEY, dataset_id TEXT NOT NULL REFERENCES datasets(id) ON DELETE CASCADE,
+            video_id TEXT NOT NULL REFERENCES videos(id) ON DELETE CASCADE,
+            position INTEGER NOT NULL, external_candidate_id TEXT, source TEXT NOT NULL, transcript TEXT,
+            candidate_ms INTEGER NOT NULL, refined_ms INTEGER, clip_start_ms INTEGER NOT NULL,
+            clip_end_ms INTEGER NOT NULL, context_frames TEXT NOT NULL,
+            label TEXT NOT NULL DEFAULT 'UNLABELED'
+                CHECK(label IN ('UNLABELED','SKIP','NEW_ITEM','SAME_ITEM','NO_PRODUCT','UNCERTAIN')),
+            CHECK(refined_ms IS NULL OR (label='NEW_ITEM' AND refined_ms >= clip_start_ms AND refined_ms < clip_end_ms)),
+            UNIQUE(dataset_id, position)
+        );
+        CREATE TABLE IF NOT EXISTS transition_history (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, dataset_id TEXT NOT NULL REFERENCES datasets(id) ON DELETE CASCADE,
+            card_id TEXT NOT NULL REFERENCES transition_cards(id) ON DELETE CASCADE,
+            previous_label TEXT NOT NULL, previous_refined_ms INTEGER, action_id TEXT NOT NULL,
+            undone INTEGER NOT NULL DEFAULT 0, UNIQUE(dataset_id, action_id)
+        );
         CREATE TABLE IF NOT EXISTS preference_history (
             id INTEGER PRIMARY KEY AUTOINCREMENT, dataset_id TEXT NOT NULL,
             preference_id TEXT NOT NULL, previous_choice TEXT NOT NULL,
@@ -96,6 +113,10 @@ def init_db():
             db.execute("ALTER TABLE datasets ADD COLUMN left_category TEXT")
         if "right_category" not in columns:
             db.execute("ALTER TABLE datasets ADD COLUMN right_category TEXT")
+        video_columns = {row["name"] for row in db.execute("PRAGMA table_info(videos)")}
+        for column in ("sha256", "playback_name"):
+            if column not in video_columns:
+                db.execute(f"ALTER TABLE videos ADD COLUMN {column} TEXT")
         db.execute("CREATE INDEX IF NOT EXISTS idx_datasets_owner ON datasets(owner_type,owner_id,updated_at)")
         usage_sql = db.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='demo_ip_usage'").fetchone()[0]
         if "'uploaded'" not in usage_sql:
@@ -108,17 +129,19 @@ def init_db():
             INSERT INTO demo_ip_usage SELECT * FROM demo_ip_usage_old;
             DROP TABLE demo_ip_usage_old;
             """)
-    # Existing databases have a CHECK constraint that predates response labeling.
+    # Older databases may have a kind constraint with fewer modes.
     with sqlite3.connect(DB_PATH, timeout=30) as db:
         schema = db.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='datasets'").fetchone()[0]
-        if "'classification'" not in schema and "CHECK(kind IN" in schema:
+        if "'item_transition'" not in schema and "CHECK(kind IN" in schema:
             db.execute("PRAGMA foreign_keys=OFF")
             db.execute("BEGIN IMMEDIATE")
             try:
                 columns = [row[1] for row in db.execute("PRAGMA table_info(datasets)")]
                 column_list = ",".join(columns)
-                expanded = schema.replace("'video','preference','response'", "'video','preference','response','classification'", 1) if "'response'" in schema else schema.replace("'video','preference'", "'video','preference','response','classification'", 1)
-                db.execute(expanded.replace("CREATE TABLE datasets", "CREATE TABLE datasets_new", 1))
+                modes = "'video','preference','response','classification','item_transition'"
+                start = schema.index("CHECK(kind IN (") + len("CHECK(kind IN (")
+                expanded = schema[:start] + modes + schema[schema.index(")", start):]
+                db.execute("CREATE TABLE datasets_new " + expanded[expanded.index("("):])
                 db.execute(f"INSERT INTO datasets_new ({column_list}) SELECT {column_list} FROM datasets")
                 db.execute("DROP TABLE datasets")
                 db.execute("ALTER TABLE datasets_new RENAME TO datasets")
