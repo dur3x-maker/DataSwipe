@@ -703,9 +703,9 @@ def cancel_deletion(dataset_id: str, auth: AuthContext = Depends(require_auth)):
 @app.delete("/api/datasets/{dataset_id}")
 def delete_dataset(dataset_id: str, auth: AuthContext = Depends(require_auth)):
     with connect() as db:
+        db.execute("BEGIN IMMEDIATE")
         row = dataset_or_404(db, dataset_id, auth)
-        busy = {"uploading", "queued", "processing"} if row["kind"] == "item_transition" else {"processing"}
-        if row["status"] in busy or dataset_id in active_downloads:
+        if row["status"] in {"uploading", "queued", "processing"} or dataset_id in active_downloads:
             raise HTTPException(409, "Dataset is busy")
         db.execute("DELETE FROM label_history WHERE dataset_id=?", (dataset_id,))
         db.execute("DELETE FROM preference_history WHERE dataset_id=?", (dataset_id,))

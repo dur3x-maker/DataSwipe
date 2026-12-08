@@ -1,11 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { ArrowLeft, Clock3, Download, Play, RotateCcw, X } from 'lucide-react'
+import { ArrowLeft, Check, Clock3, Download, Play, RotateCcw, X } from 'lucide-react'
 import { api, download, getRole, transitionImage, transitionPlayback } from './api'
 import { Countdown } from './PreferenceLabeler'
 import { SwipeChoiceCard, type DecisionRequest } from './SwipeChoiceCard'
 import type { Dataset, TransitionCard, TransitionLabel } from './types'
 
 type Pending = {cardId:string; label:TransitionLabel; refined_ms:number|null; actionId:string}
+type BoundaryStatus = 'draft' | 'pending' | 'saved'
 const labelName:Record<TransitionLabel,string> = {
   NEW_ITEM:'New item', SAME_ITEM:'Same item', NO_PRODUCT:'No product',
   UNCERTAIN:'Uncertain', SKIP:'Skipped', UNLABELED:'Unlabeled',
@@ -17,23 +18,40 @@ function time(ms:number) {
     '.' + String(ms % 1000).padStart(3, '0')
 }
 
-function ContextCard({item,datasetId}:{item:TransitionCard;datasetId:string}) {
+function ContextFrames({item,datasetId,side}:{item:TransitionCard;datasetId:string;side:'before'|'after'}) {
+  return <section aria-label={side}>
+    <h3>{side}</h3>
+    <div className="context-frames">{item[side].map(frame=><figure key={frame.path}>
+      <img draggable={false} src={transitionImage(datasetId,frame.path)} alt={'Frame at ' + time(frame.timestamp_ms)}/>
+      <figcaption>{time(frame.timestamp_ms)}</figcaption>
+    </figure>)}</div>
+    {item[side].length === 0 && <p className="hint">No frames on this side</p>}
+  </section>
+}
+
+function ContextCard({item,datasetId,refined,boundaryStatus}:{
+  item:TransitionCard;datasetId:string;refined:number|null;boundaryStatus:BoundaryStatus
+}) {
   return <div className="transition-content">
-    <div className="transition-time"><strong>{time(item.candidate_ms)}</strong><span>{labelName[item.label]}</span></div>
-    {(['before','after'] as const).map(side=><section key={side} aria-label={side}>
-      <h3>{side}</h3>
-      <div className="context-frames">{item[side].map(frame=><figure key={frame.path}>
-        <img draggable={false} src={transitionImage(datasetId,frame.path)} alt={'Frame at ' + time(frame.timestamp_ms)}/>
-        <figcaption>{time(frame.timestamp_ms)}</figcaption>
-      </figure>)}</div>
-      {item[side].length === 0 && <p className="hint">No frames on this side</p>}
-    </section>)}
+    <div className="transition-meta">
+      {refined !== null && <span className="transition-boundary">
+        <Check aria-hidden="true" size={14}/>Boundary {time(refined)} · {boundaryStatus==='saved'?'Saved':'On this device'}
+      </span>}
+      <span className="transition-label">{labelName[item.label]}</span>
+    </div>
+    <ContextFrames item={item} datasetId={datasetId} side="before"/>
+    <div className="transition-divider">
+      <strong>{time(item.candidate_ms)}</strong>
+      <span>Did the item change?</span>
+    </div>
+    <ContextFrames item={item} datasetId={datasetId} side="after"/>
     {item.transcript && <p className="transition-transcript">{item.transcript}</p>}
   </div>
 }
 
-function ClipPlayer({item,datasetId,refined,onChange,onClose}:{
-  item:TransitionCard;datasetId:string;refined:number|null;onChange:(ms:number|null)=>void;onClose:()=>void
+function ClipPlayer({item,datasetId,refined,boundaryStatus,onChange,onClose}:{
+  item:TransitionCard;datasetId:string;refined:number|null;boundaryStatus:BoundaryStatus
+  onChange:(ms:number|null)=>void;onClose:()=>void
 }) {
   const video = useRef<HTMLVideoElement>(null)
   const [position,setPosition] = useState(item.clip_start_ms)
@@ -87,7 +105,16 @@ function ClipPlayer({item,datasetId,refined,onChange,onClose}:{
           disabled={!ready||!!error} onChange={event=>{video.current?.pause();seek(Number(event.target.value))}}/>
         <output>{time(position)}</output>
       </div>
-      <p>Candidate {time(item.candidate_ms)}{refined !== null && ' · Boundary ' + time(refined)}</p>
+      <div className="clip-boundary">
+        <span>Candidate {time(item.candidate_ms)}</span>
+        <div role="status">
+          {refined !== null && <>
+            <strong className="transition-boundary"><Check aria-hidden="true" size={16}/>Boundary set · {time(refined)}</strong>
+            <span>{boundaryStatus==='saved'?'Saved to server':boundaryStatus==='pending'
+              ? 'On this device · awaiting sync' : 'On this device · saves with New item'}</span>
+          </>}
+        </div>
+      </div>
       {error && <p className="error" role="alert">{error}</p>}
       <div className="clip-controls">
         <button className="primary" disabled={!ready||!!error} onClick={()=>{
@@ -126,7 +153,9 @@ export function TransitionLabeler({datasetId,onBack}:{datasetId:string;onBack:()
   const [dataset,setDataset] = useState<Dataset>()
   const [items,setItems] = useState<TransitionCard[]>([])
   const [index,setIndex] = useState(0)
-  const [pending,setPending] = useState(false)
+  const [queue,setQueue] = useState<Pending[]>([])
+  const [complete,setComplete] = useState(false)
+  const completionShown = useRef(false)
   const [notice,setNotice] = useState('')
   const [request,setRequest] = useState<DecisionRequest>(null)
   const [swiping,setSwiping] = useState(false)
@@ -140,9 +169,19 @@ export function TransitionLabeler({datasetId,onBack}:{datasetId:string;onBack:()
     try {return JSON.parse(localStorage.getItem(key) || '[]')} catch {return []}
   },[key])
   const current = items[index]
-  const next = items[index+1]
+  const pending = queue.length > 0
+  const refined = draft ?? current?.refined_ms ?? null
+  const storedBoundaryStatus = (cardId:string):BoundaryStatus =>
+    queue.some(entry=>entry.cardId===cardId) ? 'pending' : 'saved'
+  const boundaryStatus = draft !== null ? 'draft' : current ? storedBoundaryStatus(current.id) : 'saved'
   const reviewed = items.filter(item=>item.label !== 'UNLABELED').length
-  const percent = items.length ? Math.round(reviewed / items.length * 100) : 0
+  const finished = items.length > 0 && reviewed === items.length
+  const progress = items.length ? reviewed / items.length * 100 : 0
+  const percent = finished ? 100 : Math.min(99,Math.round(progress))
+  const finishesWithCurrent = current?.label==='UNLABELED' && reviewed===items.length-1
+  const firstRemaining = items.findIndex((item,position)=>position!==index && item.label==='UNLABELED')
+  const advanceTo = finishesWithCurrent ? index : items[index+1] ? index+1 : firstRemaining
+  const next = advanceTo === index ? undefined : items[advanceTo]
 
   const flush = useCallback(()=>{
     if (sending.current) return sending.current
@@ -151,14 +190,15 @@ export function TransitionLabeler({datasetId,onBack}:{datasetId:string;onBack:()
         if (!navigator.onLine) {setNotice('Saved on this device · waiting for connection');return false}
         try {
           await api.transitionDecision(datasetId,entry.cardId,entry.label,entry.refined_ms,entry.actionId)
-          localStorage.setItem(key,JSON.stringify(loadQueue().filter(item=>item.actionId !== entry?.actionId)))
+          const remaining = loadQueue().filter(item=>item.actionId !== entry?.actionId)
+          localStorage.setItem(key,JSON.stringify(remaining))
+          setQueue(remaining)
           if (getRole() === 'owner') setDataset(data=>data && {...data,delete_after:null})
         } catch (reason) {
           setNotice('Decision pending · ' + (reason as Error).message)
           return false
         }
       }
-      setPending(false)
       setNotice(message=>message.startsWith('Decision pending') || message.startsWith('Saved on this device') ? '' : message)
       return true
     }
@@ -170,6 +210,7 @@ export function TransitionLabeler({datasetId,onBack}:{datasetId:string;onBack:()
     let active = true
     Promise.all([api.dataset(datasetId),api.transitions(datasetId)]).then(([data,cards])=>{
       if (!active) return
+      completionShown.current = cards.length > 0 && cards.every(card=>card.label!=='UNLABELED')
       const queue = loadQueue()
       const decisions = new Map(queue.map(entry=>[entry.cardId,entry]))
       const merged = cards.map(card=>{
@@ -180,7 +221,7 @@ export function TransitionLabeler({datasetId,onBack}:{datasetId:string;onBack:()
       setDataset(data)
       setItems(merged)
       setIndex(first < 0 ? Math.max(0,merged.length-1) : first)
-      setPending(queue.length > 0)
+      setQueue(queue)
       void flush()
     }).catch(reason=>{if(active)setNotice(reason.message)})
     const onOnline = ()=>{
@@ -200,6 +241,13 @@ export function TransitionLabeler({datasetId,onBack}:{datasetId:string;onBack:()
     }
   },[datasetId,next])
 
+  useEffect(()=>{
+    if (finished && !pending && !completionShown.current) {
+      completionShown.current = true
+      setComplete(true)
+    }
+  },[finished,pending])
+
   const resetCard = (position:number) => {
     setIndex(position)
     setDraft(null)
@@ -213,15 +261,16 @@ export function TransitionLabeler({datasetId,onBack}:{datasetId:string;onBack:()
     try {
       const actionId = crypto.randomUUID?.() || Date.now() + '-' + Math.random()
       const entry = {cardId:current.id,label,refined_ms,actionId}
-      localStorage.setItem(key,JSON.stringify([...loadQueue(),entry]))
+      const updated = [...loadQueue(),entry]
+      localStorage.setItem(key,JSON.stringify(updated))
+      setQueue(updated)
     } catch {
       setNotice('Could not save this decision on the device')
       resetCard(index)
       return
     }
     setItems(previous=>previous.map(card=>card.id===current.id ? {...card,label,refined_ms} : card))
-    setPending(true)
-    if (advance) resetCard(Math.min(index+1,items.length-1))
+    if (advance) resetCard(advanceTo < 0 ? index : advanceTo)
     void flush()
   }
 
@@ -241,6 +290,7 @@ export function TransitionLabeler({datasetId,onBack}:{datasetId:string;onBack:()
 
   async function exportZip() {
     setBusy(true)
+    setNotice('')
     try {
       if (!(await flush())) return
       await download('/api/datasets/' + datasetId + '/export.zip',(dataset?.name || 'dataset') + '.zip')
@@ -253,6 +303,10 @@ export function TransitionLabeler({datasetId,onBack}:{datasetId:string;onBack:()
   const locked = busy || swiping
   useEffect(()=>{
     const keydown = (event:KeyboardEvent)=>{
+      if (complete) {
+        if (event.key === 'Escape' && !busy) setComplete(false)
+        return
+      }
       if (player) {
         if (event.key === 'Escape') setPlayer(false)
         return
@@ -283,16 +337,16 @@ export function TransitionLabeler({datasetId,onBack}:{datasetId:string;onBack:()
     {current ? <>
       <section className="label-progress">
         <div><strong>{reviewed.toLocaleString()}</strong><span> of {items.length.toLocaleString()} reviewed</span></div>
-        <span>{percent}%</span><i><b style={{width:percent+'%'}}/></i>
+        <span>{percent}%</span><i><b style={{width:progress+'%'}}/></i>
       </section>
-      <div className="transition-stage" style={{pointerEvents:busy ? "none" : undefined}}>
-        <SwipeChoiceCard key={current.id+':'+deck} content={<ContextCard item={current} datasetId={datasetId}/>}
-          next={next&&<ContextCard item={next} datasetId={datasetId}/>} request={request}
+      <div className="transition-stage" style={{pointerEvents:busy || complete ? "none" : undefined}}>
+        <SwipeChoiceCard key={current.id+':'+deck} content={<ContextCard item={current} datasetId={datasetId} refined={refined} boundaryStatus={boundaryStatus}/>}
+          next={next&&<ContextCard item={next} datasetId={datasetId} refined={next.refined_ms}
+            boundaryStatus={storedBoundaryStatus(next.id)}/>} request={request}
           onRequestHandled={()=>{setRequest(null);setSwiping(true)}} onDecision={choice=>decide(choice==='B'?'NEW_ITEM':'SAME_ITEM')}/>
       </div>
       <div className="transition-clip-row">
         <button className="secondary" disabled={locked} onClick={()=>setPlayer(true)}><Play size={16}/>Clip / boundary</button>
-        {(draft ?? current.refined_ms) !== null && <span>{time((draft ?? current.refined_ms)!)}</span>}
       </div>
       <div className="transition-buttons">
         <button className="secondary" disabled={locked} onClick={()=>swipe('A')}>Same item</button>
@@ -306,11 +360,27 @@ export function TransitionLabeler({datasetId,onBack}:{datasetId:string;onBack:()
       </div>
       <CandidateStrip items={items} index={index} onPick={position=>{if(!locked)resetCard(position)}}/>
     </> : !notice && <div className="page-loader"/>}
-    {notice && <button className="toast" onClick={()=>setNotice('')}>{notice}</button>}
-    {player&&current&&<ClipPlayer datasetId={datasetId} item={current} refined={draft ?? current.refined_ms}
+    {notice && !complete && <button className="toast" onClick={()=>setNotice('')}>{notice}</button>}
+    {player&&current&&<ClipPlayer datasetId={datasetId} item={current} refined={refined} boundaryStatus={boundaryStatus}
       onClose={()=>setPlayer(false)} onChange={ms=>{
         if (current.label==='NEW_ITEM') decide('NEW_ITEM',ms,false)
         else setDraft(ms)
       }}/>}
+    {complete && <div className="modal-backdrop completion-backdrop" onClick={()=>{if(!busy)setComplete(false)}}>
+      <section className="completion-modal" role="dialog" aria-modal="true" aria-labelledby="transition-completion"
+        onClick={event=>event.stopPropagation()}>
+        <button className="completion-close" disabled={busy} onClick={()=>setComplete(false)} aria-label="Close"><X/></button>
+        <div className="completion-mark"><Download/></div>
+        <h2 id="transition-completion">Labeling complete</h2>
+        <p>Your dataset is ready to export</p>
+        <div className="completion-stats">
+          <div><strong>{items.filter(item=>item.label!=='SKIP').length.toLocaleString()}</strong><span>Exportable</span></div>
+          <div><strong>{items.filter(item=>item.label==='SKIP').length.toLocaleString()}</strong><span>Skipped</span></div>
+        </div>
+        {notice && <div className="error" role="alert">{notice}</div>}
+        <button className="primary wide" disabled={busy} onClick={()=>void exportZip()}><Download/>Download ZIP</button>
+        <button className="completion-continue" disabled={busy} onClick={()=>setComplete(false)}>Continue reviewing</button>
+      </section>
+    </div>}
   </main>
 }

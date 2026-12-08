@@ -8,6 +8,8 @@ The public demo requires no registration or personal data. It accepts one source
 
 ## What it does
 
+In **Datasets**, swipe a row left to reveal the trash button and tap it to delete the dataset. Swipe back or tap outside the row to close the action.
+
 ### Video Frame Labeling
 
 Choose **Frame Quality** for individual frames or **Item Transition** for product boundaries.
@@ -23,9 +25,9 @@ Choose **Frame Quality** for individual frames or **Item Transition** for produc
 #### Item Transition
 
 1. Upload videos and generate candidates at the selected step (2 seconds by default), or upload videos with a JSON/CSV candidate manifest. Demo supports automatic generation from one video.
-2. Compare up to three frames one second apart on each side, read the optional transcript, and play an eight-second clip with sound (shorter if the source is shorter). Use the clip timeline to set or reset the boundary for **New item**.
+2. Compare up to three frames on each side of the candidate time and answer **Did the item change?** Play the clip with sound if needed. Use **Set boundary** or **Reset** to refine a **New item** decision. The clip and card show the refined time and whether it has synced.
 3. Swipe right for **New item** and left for **Same item**. Use **No product**, **Uncertain**, **Skip**, or **Undo** as needed. Turning, measuring, folding, showing a tag, or briefly taking the same item off-screen are **Same item** unless the item being demonstrated changes.
-4. Download a ZIP containing JPEGs, `labels.csv`, and `manifest.json` (schema version 1). The ZIP includes all four classes and omits skipped and unlabeled candidates. The CSV and JSON use integer milliseconds. Group training splits by `video_sha256` to keep cards from the same source together.
+4. After the last decision syncs, use **Labeling complete** to download the ZIP or keep reviewing. The ZIP contains JPEGs, `labels.csv`, and `manifest.json` (schema version 1). It includes all four classes and omits skipped and unlabeled candidates. The CSV and JSON use integer milliseconds. Group training splits by `video_sha256` to keep cards from the same source together.
 
 ### Preference Labeling
 

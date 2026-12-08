@@ -37,6 +37,31 @@ class ResponseApiTest(unittest.TestCase):
     def upload(self, dataset, name, content):
         return self.client.post(f'/api/datasets/{dataset}/preferences/import', files={'file': (name, content)}, headers=self.headers)
 
+    def test_library_delete_uses_dataset_cleanup_for_every_kind(self):
+        for kind in ("video", "item_transition", "preference", "response", "classification"):
+            with self.subTest(kind=kind):
+                payload = {"name": "To remove", "kind": kind}
+                if kind == "classification":
+                    payload.update(left_category="Left", right_category="Right")
+                created = self.client.post("/api/datasets", json=payload, headers=self.headers)
+                self.assertEqual(created.status_code, 200, created.text)
+                dataset_id = created.json()["id"]
+                url = f"/api/datasets/{dataset_id}"
+                root = Path(self.tmp.name) / "datasets" / dataset_id
+                file = root / "uploads" / "fixture"
+                file.parent.mkdir(exist_ok=True)
+                file.write_bytes(b"fixture")
+                with sqlite3.connect(Path(self.tmp.name) / "dataswipe.sqlite3") as db:
+                    for status in ("uploading", "queued", "processing"):
+                        db.execute("UPDATE datasets SET status=? WHERE id=?", (status, dataset_id))
+                        db.commit()
+                        self.assertEqual(self.client.delete(url, headers=self.headers).status_code, 409)
+                        self.assertTrue(file.is_file())
+                    db.execute("UPDATE datasets SET status='draft' WHERE id=?", (dataset_id,))
+                self.assertEqual(self.client.delete(url, headers=self.headers).status_code, 200)
+                self.assertEqual(self.client.get(url, headers=self.headers).status_code, 404)
+                self.assertFalse(root.exists())
+
     def test_response_import_decisions_export_undo(self):
         dataset = self.create('response')
         self.assertEqual(self.upload(dataset, 'bad.csv', b'prompt,wrong\nx,y\n').status_code, 400)

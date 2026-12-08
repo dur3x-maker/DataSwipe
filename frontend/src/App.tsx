@@ -1,6 +1,6 @@
-import { useEffect, useState } from 'react'
-import { motion, useReducedMotion } from 'framer-motion'
-import { ArrowLeft, Check, ChevronRight, Clock3, FileText, FileVideo2, LogOut, Moon, Plus, Sun, Upload } from 'lucide-react'
+import { useEffect, useRef, useState } from 'react'
+import { animate, motion, useMotionValue, useReducedMotion, useTransform } from 'framer-motion'
+import { ArrowLeft, Check, ChevronRight, Clock3, FileText, FileVideo2, LogOut, Moon, Plus, Sun, Trash2, Upload } from 'lucide-react'
 import { api, clearToken, getRole, getToken } from './api'
 import type { Dataset, PreferenceStats, VideoStats } from './types'
 import { Labeler } from './Labeler'
@@ -32,10 +32,109 @@ function Login({onDone}:{onDone:()=>void}) {
 
 function Empty({onCreate}:{onCreate:()=>void}) {return <section className="empty"><div className="empty-visual"><div className="stack one"/><div className="stack two"/><div className="stack main"><Plus/></div></div><h2>Start with your data</h2><p>Choose a labeling mode, import a source file, and make decisions with a swipe.</p><button className="primary" onClick={onCreate}><Plus/>New dataset</button></section>}
 
+const deleteActionWidth = 64
+
+function DatasetRow({dataset,revealed,deleting,onReveal,onOpen,onDelete}:{
+  dataset:Dataset;revealed:boolean;deleting:boolean;onReveal:(open:boolean)=>void;onOpen:()=>void;onDelete:()=>void
+}) {
+  const x = useMotionValue(0)
+  const visibility = useTransform(x,value=>value < -.5 ? 'visible' : 'hidden')
+  const dragged = useRef(false)
+  const reduced = useReducedMotion()
+  const width = revealed ? -deleteActionWidth : 0
+  useEffect(()=>{
+    const animation = animate(x,width,{duration:reduced ? 0 : .18})
+    return ()=>animation.stop()
+  },[x,width,reduced])
+
+  const {stats,status,progress} = dataset
+  const reviewed = stats.total - stats.unlabeled
+  const video = dataset.kind === 'video' || dataset.kind === 'item_transition'
+  const detail = status === 'ready'
+    ? `${reviewed.toLocaleString()} of ${stats.total.toLocaleString()} ${dataset.kind==='video'?'labeled':'reviewed'}`
+    : !video ? 'JSONL or CSV'
+    : status === 'processing' || status === 'queued' ? `Extracting · ${Math.round(progress*100)}%`
+    : status === 'error' ? 'Needs attention'
+    : `${dataset.videos.length} video${dataset.videos.length===1?'':'s'}`
+
+  return <div className="dataset-swipe" data-dataset-id={dataset.id}>
+    <motion.button className="dataset-row" style={{x}} drag={deleting ? false : 'x'}
+      dragConstraints={{left:-deleteActionWidth,right:0}} dragElastic={0} dragMomentum={false}
+      onPointerDown={()=>{dragged.current=false}}
+      onDragStart={()=>{dragged.current=true}}
+      onDragEnd={(_,info)=>{
+        const offset = info.offset.x
+        const show = offset < -20 || (offset <= 20 && revealed)
+        if (show === revealed) animate(x,width,{duration:reduced ? 0 : .18})
+        else onReveal(show)
+      }}
+      onKeyDown={event=>{
+        if (!deleting && ['ArrowLeft','ArrowRight','Escape'].includes(event.key)) {
+          event.preventDefault()
+          onReveal(event.key==='ArrowLeft')
+        }
+      }}
+      onClick={event=>{
+        if (deleting || (dragged.current && event.detail !== 0)) return
+        if (revealed) onReveal(false)
+        else onOpen()
+      }}>
+      <div className="dataset-icon">{video?<FileVideo2/>:<FileText/>}</div>
+      <div className="dataset-copy">
+        <strong>{dataset.name}</strong><span>{detail}</span>
+        <div className="mini-progress"><i style={{width:`${(stats.total ? reviewed/stats.total : progress)*100}%`}}/></div>
+      </div>
+      {dataset.delete_after?<Clock3 className="danger-icon"/>:<ChevronRight className="chevron"/>}
+    </motion.button>
+    <motion.button className="dataset-delete" style={{visibility}} aria-label={`Delete ${dataset.name}`}
+      disabled={!revealed||deleting} aria-hidden={!revealed} onClick={onDelete}><Trash2/></motion.button>
+  </div>
+}
+
 function Home({open,create,logout}:{open:(dataset:Dataset)=>void;create:()=>void;logout:()=>void}) {
-  const [datasets,setDatasets]=useState<Dataset[]|null>(null)
+  const [datasets,setDatasets] = useState<Dataset[]|null>(null)
+  const [revealed,setRevealed] = useState<string|null>(null)
+  const [deleting,setDeleting] = useState<string|null>(null)
+  const [notice,setNotice] = useState('')
   useEffect(()=>{api.datasets().then(setDatasets).catch(()=>setDatasets([]))},[])
-  return <Shell onLogout={logout}><section className="home-head"><div><p className="eyebrow">LIBRARY</p><h1>Datasets</h1></div><button className="round-add" onClick={create}><Plus/></button></section>{datasets===null?<div className="skeleton-list"><i/><i/><i/></div>:datasets.length===0?<Empty onCreate={create}/>:<section className="dataset-list">{datasets.map(dataset=>{const done=dataset.stats.total-dataset.stats.unlabeled;const video=dataset.kind==='video'||dataset.kind==='item_transition';const detail=!video?dataset.status==='ready'?`${done.toLocaleString()} of ${dataset.stats.total.toLocaleString()} reviewed`:'JSONL or CSV':dataset.status==='ready'?`${done.toLocaleString()} of ${dataset.stats.total.toLocaleString()} labeled`:dataset.status==='processing'||dataset.status==='queued'?`Extracting · ${Math.round(dataset.progress*100)}%`:dataset.status==='error'?'Needs attention':`${dataset.videos.length} video${dataset.videos.length===1?'':'s'}`;return <button className="dataset-row" key={dataset.id} onClick={()=>open(dataset)}><div className="dataset-icon">{video?<FileVideo2/>:<FileText/>}</div><div className="dataset-copy"><strong>{dataset.name}</strong><span>{detail}</span><div className="mini-progress"><i style={{width:`${dataset.stats.total?done/dataset.stats.total*100:dataset.progress*100}%`}}/></div></div>{dataset.delete_after?<Clock3 className="danger-icon"/>:<ChevronRight className="chevron"/>}</button>})}</section>}</Shell>
+  useEffect(()=>{
+    if (!revealed) return
+    const dismiss = (event:PointerEvent) => {
+      if ((event.target as Element).closest('.dataset-swipe')?.getAttribute('data-dataset-id') !== revealed) setRevealed(null)
+    }
+    document.addEventListener('pointerdown',dismiss)
+    return ()=>document.removeEventListener('pointerdown',dismiss)
+  },[revealed])
+
+  async function remove(id:string) {
+    if (revealed !== id || deleting) return
+    setDeleting(id)
+    setNotice('')
+    try {
+      await api.remove(id)
+      setDatasets(list=>list?.filter(dataset=>dataset.id!==id) ?? null)
+      setRevealed(current=>current===id ? null : current)
+      if (getRole()==='demo') logout()
+    } catch (reason) {
+      setNotice((reason as Error).message)
+    } finally {
+      setDeleting(null)
+    }
+  }
+
+  return <Shell onLogout={logout}>
+    <section className="home-head">
+      <div><p className="eyebrow">LIBRARY</p><h1>Datasets</h1></div>
+      <button className="round-add" onClick={create}><Plus/></button>
+    </section>
+    {datasets===null ? <div className="skeleton-list"><i/><i/><i/></div>
+      : datasets.length===0 ? <Empty onCreate={create}/>
+      : <section className="dataset-list">{datasets.map(dataset=><DatasetRow key={dataset.id} dataset={dataset}
+          revealed={revealed===dataset.id} deleting={deleting===dataset.id}
+          onReveal={show=>setRevealed(current=>show ? dataset.id : current===dataset.id ? null : current)}
+          onOpen={()=>open(dataset)} onDelete={()=>void remove(dataset.id)}/>)}</section>}
+    {notice && <button className="toast" onClick={()=>setNotice('')}>{notice}</button>}
+  </Shell>
 }
 
 function ModeChooser({back,choose,video}:{back:()=>void;choose:(kind:DatasetKind)=>void;video:()=>void}) {
